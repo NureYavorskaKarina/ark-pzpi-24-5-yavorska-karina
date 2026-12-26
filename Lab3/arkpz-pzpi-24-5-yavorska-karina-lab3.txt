@@ -1,0 +1,933 @@
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Катедра програмної інженерії
+ЗВІТ
+до лабораторної роботи № 3
+з дисципліни «Аналіз та рефакторинґ коду»
+на тему: «Розробка бізнес-логіки та функцій адміністрування серверної частини програмної системи»
+Виконала
+ст. гр. ПЗПІ-24-5
+Яворська Каріна
+Перевірив
+асистент катедри ПІ
+Дашенков Дмитро Сергійович
+Харків 2026
+
+1 ІСТОРІЯ ЗМІН
+Зміни, внесені до звіту під час виконання лабораторної роботи, наведено в таблиці 1.1.
+Таблиця 1.1 – Історія змін звіту
+№ | Дата | Версія звіту | Опис змін та виправлень
+1 | 08.12.2026 | 0.1 | Створено розділи «Завдання» та «Опис виконаної роботи»
+2 | 08.12.2026 | 0.2 | Додано опис адміністрування, висновки та додатки А і Б
+2 ЗАВДАННЯ
+Метою роботи є розроблення бізнес-логіки та функцій адміністрування серверної частини програмної системи для контролю системи зрошення AquaZone. Потрібно було реалізувати математичні методи обробки даних предметної області, які описано в розділі 3.1.2 документа Vision & Scope, і функції адміністрування з розділу 3.1.3: керування користувачами та параметрами системи, резервне копіювання, експорт та імпорт даних і налаштувань, керування сертифікатами. Також потрібно було створити UML-діаграми діяльності та взаємодії серверної частини, перевірити роботу системи і оновити код у репозиторії GitHub.
+3 ОПИС ВИКОНАНОЇ РОБОТИ
+3.1 Архітектура бізнес-логіки
+Серверну частину з лабораторної роботи № 2 розширено двома групами модулів. Пакет app/analytics містить лише чисті функції: вони отримують числа й повертають числа або невеликі об’єкти значень і не звертаються ні до бази даних, ні до системного годинника. Сервіси шару services збирають потрібні дані з MongoDB, викликають ці функції та зберігають результат. Такий поділ дозволяє перевіряти математичні методи модульними тестами без бази даних, а сервіси інтеграційними тестами через REST API.
+Параметри бізнес-логіки винесено в документ settings/business колекції settings. Адміністратор змінює їх через API без перезапуску сервера: мінімальний рівень води в баку, допустимий вік даних рівня, коефіцієнт згладжування, тривалість періоду аналізу, допуск відхилення плану від факту, пороги виявлення аномалій, увімкнення розумних розкладів і фонового планувальника. Значення за замовчуванням задають змінні середовища та модель BusinessSettings, а кожне нове значення проходить перевірку діапазону (лістинг Б.12). Будь-яка команда поливу, ручна, автоматична чи за розкладом, створюється одним методом create_command, тому жодне джерело команд не може обійти правила допуску з лабораторної роботи № 2.
+3.2 Розрахунок потреби зони у воді
+Потребу зони у воді сервер обчислює за дефіцитом вологості в кореневому шарі ґрунту:
+V = A · d · (θц − θ) · 10,  (1)
+де V є потрібним об’ємом води, л; A є площею зони, м²; d є глибиною кореневого шару, м; θц є цільовою вологістю, тобто верхньою межею діапазону зони, %; θ є поточною згладженою вологістю, %. Один відсоток об’ємної вологості в одному кубічному метрі ґрунту відповідає 10 л води, звідси множник 10.
+Отриманий об’єм обмежується лімітом зони, а тривалість поливу обчислюється як t = ⌈V / Q⌉, де Q є номінальною витратою клапана, л/хв. Тривалість округлюється вгору до цілих хвилин, бо пристрій рахує хвилини. Якщо тривалість перевищує ліміт часу, об’єм зменшується до кількості води, яку клапан подасть за граничний час. Обернену формулу Δθ = V / (A · d · 10) використано для оцінки очікуваного приросту вологості після поливу. Реалізацію наведено в лістингу Б.1.
+3.3 Згладжування вимірювань і прогноз
+Ємнісний датчик вологості іноді дає поодинокі викиди, і такий викид не повинен запускати полив. Тому часовий ряд спочатку очищується фільтром Гампеля: значення вважається викидом, якщо його відхилення від медіани ковзного вікна з семи точок перевищує три оцінки стандартного відхилення, обчислені через медіанне абсолютне відхилення з коефіцієнтом 1,4826. Викид замінюється медіаною вікна. Щоб фільтр працював і тоді, коли більшість значень однакові, знизу оцінку обмежено роздільною здатністю датчика 0,5 %.
+Очищений ряд згладжується експоненційним ковзним середнім:
+sₖ = α · xₖ + (1 − α) · sₖ₋₁,  (2)
+де xₖ є k-тим виміром, sₖ є згладженим значенням, α є коефіцієнтом згладжування з діапазону від 0,1 до 0,5, за замовчуванням 0,3. Останнє згладжене значення використовується як поточна вологість θ у формулі (1). Реалізацію наведено в лістингу Б.2.
+Швидкість висихання ґрунту оцінюється лінійною регресією методом найменших квадратів y = a + b · t за точками, виміряними після завершення останнього поливу, бо лише вони показують природне висихання. Нахил b має одиницю відсоток за годину, а коефіцієнт детермінації R² показує, наскільки рівномірним є висихання. Час до досягнення нижньої межі θmin обчислюється як (θmin − θ) / b, якщо b від’ємний (лістинг Б.3).
+На цих величинах ґрунтується рекомендація для зони (лістинг Б.5). Якщо вимірювань немає, сервер повідомляє, що рішення не прийнято. Якщо згладжена вологість нижча за нижню межу або досягне її менш ніж за годину, рекомендовано полив з об’ємом і тривалістю за формулою (1). В інших випадках полив не потрібен. Текст рекомендації локалізовано. Оператор може запустити автоматичний полив: сервер створює команду типу auto з розрахунковим об’ємом, і вона проходить ті самі правила допуску, що й ручна.
+3.4 Планувальник поливу
+Розклад зберігає дні тижня і час початку в часовому поясі зони, а сервер працює в UTC. Фоновий цикл запускається разом із застосунком і раз на хвилину викликає метод run_due (лістинг Б.6). Для кожного активного розкладу поточний момент переводиться в часовий пояс зони, обчислюється день тижня і перевіряється, чи потрапляє час початку у вікно поточного такту. Ключ слоту має вигляд дати й часу початку за місцевим часом. Унікальний частковий індекс за парою scheduleId і slot гарантує, що повторний такт або два екземпляри сервера не створять дві команди для того самого запуску.
+Якщо ввімкнено розумні розклади, планувальник перед створенням команди обчислює стан зони. Коли вологість уже досягла цілі, запуск пропускається, і в журнал записується команда зі станом rejected та причиною skip_soil_moist. Інакше плановий об’єм зменшується до розрахункової потреби, а тривалість до ⌈V / Q⌉, але не більше значень розкладу. Так розклад задає верхню межу поливу, а фактичний об’єм визначають дані датчиків. Робота фонового циклу виконується в окремому потоці, щоб синхронні запити до MongoDB не блокували обробку HTTP-запитів, а помилка одного такту записується в журнал сервера і не зупиняє цикл.
+3.5 Контроль якості поливу та виявлення аномалій
+Для кожного завершеного поливу обчислюється відхилення факту від плану:
+δ = (Vф − Vп) / Vп · 100 %,  (3)
+де Vф є фактичним об’ємом за витратоміром, л; Vп є плановим об’ємом, л. Полив вважається виконаним за планом, якщо |δ| не перевищує допуску, за замовчуванням 10 %. Ефективність поливу зони оцінюється приростом вологості на 100 л води: приріст обчислюється як різниця між максимумом вологості протягом двох годин після поливу та останнім значенням перед ним. Цей показник дозволяє порівнювати зони різної площі.
+Аномалії визначаються правилами (лістинг Б.4). Витік фіксується, якщо витрата перевищує поріг 0,5 л/хв у момент, коли в зоні немає жодного поливу. Засмічення фіксується, якщо середня витрата під час поливу менша за половину номінальної; середня витрата береться з вимірювань витратоміра, а за їх відсутності обчислюється як об’єм, поділений на тривалість. Несправність датчика фіксується, якщо зона отримала понад половину розрахункового об’єму, а вологість зросла менше ніж на поріг. Поріг дорівнює меншому з двох значень: 2 % і половини очікуваного приросту за оберненою формулою (1), інакше невеликий полив великої зони давав би хибне сповіщення. Завислий датчик фіксується, якщо стандартне відхилення щонайменше дванадцяти вимірювань менше за 0,05 %.
+Сервіс AnomalyService раз на годину перевіряє всі активні зони і зберігає знайдені аномалії в колекції alerts. Унікальний ключ сповіщення складається з коду, зони та поливу або дати, а запис виконується операцією update_one з $setOnInsert і upsert, тому повторний аналіз не дублює сповіщення. Текст сповіщення формується за мовою запиту, а технік або оператор підтверджує сповіщення після перевірки обладнання.
+3.6 Добові агрегати та чернетка розкладу
+Добові агрегати зберігаються в колекції zone_daily (лістинг Б.7). Два конвеєри агрегації записують дані в один документ зони за добу через стадію $merge: перший обчислює середню, мінімальну і максимальну вологість та кількість вимірювань з колекції часових рядів readings, другий обчислює фактичний і плановий об’єм та кількість поливів з колекції waterings. Унікальний індекс за зоною й датою дозволяє $merge оновити документ замість створення копії, тому перебудова агрегатів ідемпотентна. Фоновий цикл будує агрегати попередньої доби, а адміністратор може перебудувати будь-який період.
+Чернетку розкладу сервер обчислює за швидкістю висихання. Добова втрата води дорівнює L = A · d · r · 24 · 10, де r є швидкістю висихання, %/год. Тижнева втрата 7 · L розподіляється на найменшу кількість поливів n = ⌈7 · L / Vmax⌉, де Vmax є меншим із ліміту об’єму і Q · tmax, але не більше семи поливів на тиждень. Дні рівномірно розподіляються тижнем, початок о 06:00, коли випаровування найменше. Якщо навіть щоденні поливи на межі лімітів не покривають втрату, чернетка показує частку покриття у відсотках, і оператор бачить, що ліміти зони потрібно переглянути.
+3.7 Помічник на основі мовної моделі
+Помічник пояснює стан зони простою мовою. Усі числа в поясненні беруться з детермінованої аналітики: рекомендації, тренду, перевірки плану й факту за тиждень, непідтверджених сповіщень і чернетки розкладу. Якщо задано ключ API мовної моделі, сервер надсилає ці факти до Messages API з вимогою не вигадувати чисел і не давати порад щодо добрив чи хвороб рослин. Без ключа або при помилці зовнішнього сервісу пояснення збирається з локалізованих шаблонів, тому функція працює завжди. Чернетка розкладу не зберігається автоматично: оператор зберігає її звичайним запитом POST /schedules, і вона проходить перевірку лімітів зони.
+3.8 Локалізація та інтернаціоналізація
+Повідомлення про помилки, рекомендації, сповіщення та пояснення помічника доступні українською й англійською мовами за заголовком Accept-Language. Текст зберігається в кодуванні UTF-8. Сервер зберігає час у UTC, а зведення зони показує місцевий час у часовому поясі зони з форматом дати відповідно до мови: день, місяць і рік через крапку з 24-годинним часом для української мови, місяць, день і рік через скісну риску з 12-годинним часом для англійської. У базі даних значення зберігаються в метричних одиницях, а зведення перераховує їх у галони США, квадратні фути й галони за хвилину, якщо користувач обрав американську систему мір. Перелік зон сортується з правилами порівняння MongoDB для мови користувача, тому українські літери Є, І, Ї, Ґ стоять на своїх місцях абетки, а не за кодом символу.
+3.9 Функції адміністрування
+Усі функції адміністрування доступні лише ролі адміністратора, а кожна дія, що змінює дані, записується в журнал аудиту audit_log з часом, автором, дією та об’єктом. Записи журналу видаляються автоматично через рік завдяки TTL-індексу.
+Резервна копія (лістинг Б.8) є файлом gzip, перший рядок якого містить заголовок з назвою формату, версією й кількістю документів кожної колекції, а кожен наступний рядок містить один документ у канонічному Extended JSON. Цей формат точно зберігає типи ObjectId, дат і чисел. Сесії до копії не входять. Відновлення спочатку читає і перевіряє весь файл: формат, версію й кількість документів. Лише після цього видаляються колекції, наявні в копії, і створюються заново з валідаторами й індексами, після чого документи вставляються. Пошкоджений файл не змінює даних. Назва файлу перевіряється регулярним виразом, що виключає вихід за межі каталогу копій. Копію можна завантажити на комп’ютер і знову відвантажити на сервер.
+Експорт налаштувань створює файл JSON з параметрами бізнес-логіки, пристроями без токенів, зонами з датчиками й розкладами. Зони посилаються на пристрій за серійним номером, а розклади на зону за назвою, тому файл можна перенести на інший сервер. Імпорт (лістинг Б.9) перевіряє файл моделлю Pydantic, оновлює наявні записи за природними ключами і створює відсутні, тож повторний імпорт того самого файлу не створює копій. Пристрої імпорт не створює, бо токен пристрою видає лише реєстрація. Телеметрія експортується у форматі CSV потоком без завантаження всього обсягу в пам’ять, а імпорт CSV перевіряє кожен рядок і повідомляє номери рядків з помилками.
+Керування сертифікатами (лістинг Б.10) дозволяє створити самопідписаний сертифікат з ключем EC P-256 для тестового HTTPS, завантажити сертифікат центру сертифікації разом із закритим ключем, переглянути строк дії та відбиток SHA-256, активувати сертифікат і видалити неактивний. Під час завантаження сервер перевіряє, що закритий ключ відповідає відкритому ключу сертифіката. Активна пара копіюється у файли server.crt і server.key, які читає зворотний проксі Nginx, а файли ключів створюються з правами 600. Сертифікат зі строком дії менше 30 днів позначається як такий, що спливає. Адміністратор також керує користувачами та ролями, видає й замінює токени пристроїв, переглядає стан бази даних і кількість документів кожної колекції.
+3.10 Захист персональних даних
+Відповідно до GDPR користувач може отримати всі свої дані через GET /auth/me/data: профіль, кількість активних сесій, створені розклади й команди та записи аудиту. Видалення облікового запису через DELETE /auth/me вимагає підтвердження паролем (лістинг Б.11). Профіль і сесії видаляються, а в журналі виконання поливів і журналі аудиту ім’я користувача замінюється псевдонімом, отриманим з хешу ідентифікатора, тому історія роботи системи зберігається, але не вказує на людину. Єдиний адміністратор не може видалити свій обліковий запис, щоб система не залишилась без керування. Паролі зберігаються лише як хеш scrypt, токени лише як хеш SHA-256.
+3.11 Діаграми діяльності та взаємодії
+Діаграму діяльності рішення про полив наведено на рисунку А.1. Вона показує послідовність обробки даних від читання вимірювань до видачі команди пристрою: очищення від викидів, згладжування, паралельне обчислення тренду та потреби у воді, рішення про полив і перевірку правил допуску. Діаграму діяльності відновлення з резервної копії наведено на рисунку А.2: дані змінюються лише після повної перевірки файлу.
+Діаграму взаємодії для поливу за розкладом наведено на рисунку А.3. Фоновий цикл викликає планувальник, той отримує стан зони від IrrigationService і залежно від потреби у воді або записує пропуск, або створює команду через WateringService. Пристрій під час опитування отримує команду, і її стан змінюється атомарним оновленням. Діаграму взаємодії для аналізу аномалій наведено на рисунку А.4.
+3.12 Перевірка роботи
+Роботу бізнес-логіки й адміністрування перевірено 83 автоматичними тестами pytest (лістинг Б.13), з них 41 новий. Модульні тести перевіряють формулу (1) і обмеження лімітами, формулу (2), фільтр Гампеля, лінійний тренд і прогноз, формулу (3), кожне правило виявлення аномалій, чернетку розкладу і перетворення одиниць. Інтеграційні тести перевіряють згладжування на даних з викидом, автоматичний полив і його відхилення правилами, планувальник у часовому поясі Києва, відсутність дубліката при повторному такті, пропуск поливу вологої зони, одноразове створення сповіщень, ідемпотентну перебудову агрегатів, помічника з шаблонами, сортування українських назв, повний цикл резервного копіювання й відновлення, ідемпотентний імпорт налаштувань, імпорт CSV з помилковим рядком, перевірку відповідності ключа сертифіката, видалення облікового запису за GDPR і зміну правила допуску через параметри адміністратора. Стиль коду перевірено інструментом ruff без зауважень.
+Ручну перевірку виконано на демонстраційних даних: у зоні «Ягідник» вологість упала нижче межі, у зоні «Газон біля входу» є витрата без поливу, а останній полив зони «Сад» подав замало води. Сервер рекомендує полив першої зони, а фоновий аналіз знаходить витік і засмічення.
+4 ВИСНОВКИ
+Під час виконання лабораторної роботи розроблено бізнес-логіку серверної частини програмної системи AquaZone. Реалізовано розрахунок потреби у воді за дефіцитом вологості з обмеженням лімітами зони, очищення вимірювань фільтром Гампеля та експоненційне згладжування, лінійний тренд і прогноз досягнення нижньої межі, контроль відхилення плану від факту, оцінку ефективності поливу, виявлення витоку, засмічення, несправного та завислого датчика, добові агрегати через $merge, чернетку розкладу за швидкістю висихання та помічника з резервним режимом без мовної моделі. Планувальник працює в часовому поясі зони і не створює дублікатів команд.
+Розроблено функції адміністрування: параметри бізнес-логіки, які змінюються без перезапуску, резервні копії з перевіркою перед відновленням, експорт та імпорт налаштувань у JSON і телеметрії у CSV, керування TLS-сертифікатами, журнал аудиту, права суб’єкта даних за GDPR. Усі джерела команд поливу проходять одні правила безпеки. Правильність роботи підтверджено 83 автоматичними тестами.
+ДОДАТОК А
+Графічні матеріали
+Рисунок А.1 – UML-діаграма діяльності: рішення про полив
+Рисунок А.2 – UML-діаграма діяльності: відновлення з резервної копії
+Рисунок А.3 – UML-діаграма взаємодії: полив за розкладом
+Рисунок А.4 – UML-діаграма взаємодії: аналіз аномалій
+ДОДАТОК Б
+Програмний код
+Б.1 Потреба у воді та обмеження лімітами
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/analytics/water_balance.py#L1-L62
+  1  """Water need of a zone from the soil moisture deficit in the root layer.
+  2  
+  3  Formula (1) of Vision & Scope::
+  4  
+  5      V = A · d · (θt − θ) · 10
+  6  
+  7  ``A`` is the area in m², ``d`` the root depth in m, ``θt`` the target and ``θ``
+  8  the current volumetric moisture in %. One percent of a 1 m³ soil volume is
+  9  10 litres, hence the factor 10. The duration follows from ``t = V / Q``.
+ 10  """
+ 11  
+ 12  import math
+ 13  from dataclasses import dataclass
+ 14  
+ 15  LITERS_PER_PERCENT_M3 = 10.0
+ 16  
+ 17  
+ 18  @dataclass(frozen=True)
+ 19  class WateringPlan:
+ 20      """Volume and duration of one run after the zone limits are applied."""
+ 21  
+ 22      need_liters: float
+ 23      liters: float
+ 24      minutes: int
+ 25      capped_by: str | None
+ 26  
+ 27  
+ 28  def water_need_liters(
+ 29      area_m2: float, root_depth_m: float, target_percent: float, current_percent: float
+ 30  ) -> float:
+ 31      """Litres that raise the root layer moisture from current to target (never negative)."""
+ 32      if area_m2 <= 0 or root_depth_m <= 0:
+ 33          raise ValueError("area and root depth must be positive")
+ 34      deficit = max(0.0, target_percent - current_percent)
+ 35      return area_m2 * root_depth_m * deficit * LITERS_PER_PERCENT_M3
+ 36  
+ 37  
+ 38  def moisture_gain_percent(area_m2: float, root_depth_m: float, liters: float) -> float:
+ 39      """Inverse of formula (1): expected moisture rise after ``liters`` of water."""
+ 40      return liters / (area_m2 * root_depth_m * LITERS_PER_PERCENT_M3)
+ 41  
+ 42  
+ 43  def plan_watering(
+ 44      need_liters: float, nominal_flow_lpm: float, max_liters: float, max_minutes: int
+ 45  ) -> WateringPlan:
+ 46      """Limit the volume by the zone limits and derive the duration ``t = V / Q``.
+ 47  
+ 48      The duration is rounded up to whole minutes because the device counts
+ 49      minutes; if that exceeds the time limit, the volume is reduced to what the
+ 50      valve can deliver in ``max_minutes``.
+ 51      """
+ 52      if nominal_flow_lpm <= 0:
+ 53          raise ValueError("nominal flow must be positive")
+ 54      liters = need_liters
+ 55      capped_by = None
+ 56      if liters > max_liters:
+ 57          liters, capped_by = max_liters, "volume"
+ 58      minutes = math.ceil(liters / nominal_flow_lpm) if liters > 0 else 0
+ 59      if minutes > max_minutes:
+ 60          minutes, capped_by = max_minutes, "duration"
+ 61          liters = nominal_flow_lpm * max_minutes
+ 62      return WateringPlan(round(need_liters, 1), round(liters, 1), minutes, capped_by)
+Б.2 Фільтр Гампеля та експоненційне згладжування
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/analytics/smoothing.py#L1-L47
+  1  """Noise suppression for sensor series: Hampel outlier filter and EMA.
+  2  
+  3  A single spike of a capacitive sensor must not start a watering, so the
+  4  series is first cleaned from outliers and then smoothed, formula (2)::
+  5  
+  6      s_k = α · x_k + (1 − α) · s_(k−1)
+  7  """
+  8  
+  9  from statistics import median
+ 10  
+ 11  # Scale factor that makes MAD a consistent estimate of the standard deviation.
+ 12  MAD_TO_SIGMA = 1.4826
+ 13  
+ 14  
+ 15  def ema(values: list[float], alpha: float) -> list[float]:
+ 16      """Exponential moving average; the first value starts the series."""
+ 17      if not 0 < alpha <= 1:
+ 18          raise ValueError("alpha must be in (0, 1]")
+ 19      smoothed: list[float] = []
+ 20      for value in values:
+ 21          previous = smoothed[-1] if smoothed else value
+ 22          smoothed.append(alpha * value + (1 - alpha) * previous)
+ 23      return smoothed
+ 24  
+ 25  
+ 26  def hampel_filter(
+ 27      values: list[float], half_window: int = 3, n_sigmas: float = 3.0, min_scale: float = 0.5
+ 28  ) -> list[float]:
+ 29      """Replace points far from the local median by that median.
+ 30  
+ 31      A point is an outlier when ``|x − median| > n_sigmas · 1.4826 · max(MAD, min_scale)``
+ 32      inside a window of ``2·half_window + 1`` points. ``min_scale`` (the sensor
+ 33      resolution, %) keeps the test meaningful when most values are equal and MAD is 0.
+ 34      """
+ 35      cleaned = list(values)
+ 36      for index in range(len(values)):
+ 37          window = values[max(0, index - half_window) : index + half_window + 1]
+ 38          center = median(window)
+ 39          mad = median(abs(item - center) for item in window)
+ 40          if abs(values[index] - center) > n_sigmas * MAD_TO_SIGMA * max(mad, min_scale):
+ 41              cleaned[index] = center
+ 42      return cleaned
+ 43  
+ 44  
+ 45  def smooth_series(values: list[float], alpha: float) -> list[float]:
+ 46      """Outlier filter followed by EMA: the pipeline used by the services."""
+ 47      return ema(hampel_filter(values), alpha) if values else []
+Б.3 Лінійний тренд і прогноз
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/analytics/trend.py#L1-L43
+  1  """Linear trend of moisture and the forecast of the next watering.
+  2  
+  3  Least squares fit ``y = a + b·t`` over the smoothed series. The slope ``b``
+  4  (% per hour) shows how fast the soil dries; with it the service estimates
+  5  when moisture reaches the lower bound of the target range.
+  6  """
+  7  
+  8  from dataclasses import dataclass
+  9  
+ 10  
+ 11  @dataclass(frozen=True)
+ 12  class Trend:
+ 13      slope_per_hour: float
+ 14      intercept: float
+ 15      r_squared: float
+ 16  
+ 17  
+ 18  def linear_trend(hours: list[float], values: list[float]) -> Trend:
+ 19      """Ordinary least squares over pairs (hour, value)."""
+ 20      count = len(hours)
+ 21      if count != len(values) or count < 2:
+ 22          raise ValueError("at least two points of equal length are required")
+ 23      mean_t = sum(hours) / count
+ 24      mean_y = sum(values) / count
+ 25      s_tt = sum((t - mean_t) ** 2 for t in hours)
+ 26      if s_tt == 0:
+ 27          raise ValueError("time points must differ")
+ 28      s_ty = sum((t - mean_t) * (y - mean_y) for t, y in zip(hours, values, strict=True))
+ 29      slope = s_ty / s_tt
+ 30      intercept = mean_y - slope * mean_t
+ 31      s_yy = sum((y - mean_y) ** 2 for y in values)
+ 32      residual = sum((y - (intercept + slope * t)) ** 2 for t, y in zip(hours, values, strict=True))
+ 33      r_squared = 1 - residual / s_yy if s_yy > 0 else 1.0
+ 34      return Trend(slope, intercept, r_squared)
+ 35  
+ 36  
+ 37  def hours_until(threshold: float, current: float, slope_per_hour: float) -> float | None:
+ 38      """Hours until a falling value reaches ``threshold``; ``None`` if it does not fall."""
+ 39      if current <= threshold:
+ 40          return 0.0
+ 41      if slope_per_hour >= 0:
+ 42          return None
+ 43      return (threshold - current) / slope_per_hour
+Б.4 Правила виявлення аномалій
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/analytics/anomalies.py#L1-L101
+  1  """Rule based detection of equipment problems (feature MF-7).
+  2  
+  3  * leak: flow above a threshold while no watering of the zone is running;
+  4  * clog: mean flow during a run below a share of the nominal flow;
+  5  * sensor fault: a run delivered enough water, but moisture did not rise
+  6    (the expected rise follows from formula (1): ``Δθ = V / (A · d · 10)``);
+  7  * stuck sensor: the sensor returns practically the same value for hours.
+  8  """
+  9  
+ 10  from dataclasses import dataclass, field
+ 11  from datetime import datetime
+ 12  from statistics import pstdev
+ 13  
+ 14  
+ 15  @dataclass(frozen=True)
+ 16  class Interval:
+ 17      start: datetime
+ 18      end: datetime
+ 19  
+ 20      def contains(self, moment: datetime) -> bool:
+ 21          return self.start <= moment <= self.end
+ 22  
+ 23  
+ 24  @dataclass(frozen=True)
+ 25  class Anomaly:
+ 26      code: str
+ 27      severity: str
+ 28      at: datetime
+ 29      params: dict = field(default_factory=dict)
+ 30  
+ 31  
+ 32  def detect_leak(
+ 33      flow: list[tuple[datetime, float]], runs: list[Interval], threshold_lpm: float
+ 34  ) -> Anomaly | None:
+ 35      """The first flow reading above ``threshold_lpm`` outside all watering runs."""
+ 36      for moment, value in flow:
+ 37          if value > threshold_lpm and not any(run.contains(moment) for run in runs):
+ 38              return Anomaly("leak", "critical", moment, {"flow": round(value, 2)})
+ 39      return None
+ 40  
+ 41  
+ 42  def detect_clog(
+ 43      run: Interval,
+ 44      used_liters: float,
+ 45      nominal_flow_lpm: float,
+ 46      ratio: float,
+ 47      flow_during_run: list[float] | None = None,
+ 48  ) -> Anomaly | None:
+ 49      """Mean flow of the run is lower than ``ratio`` of the nominal flow.
+ 50  
+ 51      Flow readings are used when the device sent them; otherwise the mean flow
+ 52      is the volume divided by the run duration.
+ 53      """
+ 54      if flow_during_run:
+ 55          mean_flow = sum(flow_during_run) / len(flow_during_run)
+ 56      else:
+ 57          minutes = (run.end - run.start).total_seconds() / 60
+ 58          if minutes <= 0:
+ 59              return None
+ 60          mean_flow = used_liters / minutes
+ 61      if mean_flow < ratio * nominal_flow_lpm:
+ 62          params = {"flow": round(mean_flow, 2), "nominal": nominal_flow_lpm}
+ 63          return Anomaly("clog", "warning", run.end, params)
+ 64      return None
+ 65  
+ 66  
+ 67  def detect_sensor_fault(
+ 68      run: Interval,
+ 69      used_liters: float,
+ 70      planned_liters: float,
+ 71      moisture_before: float | None,
+ 72      moisture_after: float | None,
+ 73      min_gain_percent: float,
+ 74      expected_gain_percent: float,
+ 75  ) -> Anomaly | None:
+ 76      """Over half of the computed volume was delivered, but moisture hardly rose.
+ 77  
+ 78      The required rise is ``min_gain_percent`` (2 % by default), but never more
+ 79      than half of the rise the delivered water should give by formula (1):
+ 80      a small run on a big zone cannot be expected to add 2 %.
+ 81      """
+ 82      if moisture_before is None or moisture_after is None or planned_liters <= 0:
+ 83          return None
+ 84      gain = moisture_after - moisture_before
+ 85      threshold = min(min_gain_percent, 0.5 * expected_gain_percent)
+ 86      if used_liters >= 0.5 * planned_liters and gain < threshold:
+ 87          params = {"gain": round(gain, 1), "liters": round(used_liters, 1)}
+ 88          return Anomaly("sensor_fault", "warning", run.end, params)
+ 89      return None
+ 90  
+ 91  
+ 92  def detect_stuck_sensor(
+ 93      series: list[tuple[datetime, float]], min_points: int = 12, min_std: float = 0.05
+ 94  ) -> Anomaly | None:
+ 95      """A long series with almost zero spread means the sensor is frozen."""
+ 96      if len(series) < min_points:
+ 97          return None
+ 98      values = [value for _, value in series]
+ 99      if pstdev(values) < min_std:
+100          return Anomaly("stuck_sensor", "warning", series[-1][0], {"value": values[-1]})
+101      return None
+Б.5 Стан зони, рекомендація та автоматичний полив
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/services/irrigation_service.py#L35-L98
+ 35  class IrrigationService:
+ 36      def __init__(self, db: Database) -> None:
+ 37          self.db = db
+ 38          self.zones = ZoneRepository(db)
+ 39          self.readings = ReadingRepository(db)
+ 40          self.waterings = WateringRepository(db)
+ 41          self.settings: BusinessSettings = SettingsService(db).get()
+ 42  
+ 43      def zone_state(self, zone: Document, now: datetime | None = None) -> ZoneState:
+ 44          """Smoothed moisture, trend and the water need of the zone."""
+ 45          now = now or utc_now()
+ 46          since = now - timedelta(hours=self.settings.analysisHours)
+ 47          series = self.readings.series(zone["_id"], SensorType.MOISTURE, since, now)
+ 48          state = ZoneState(
+ 49              zoneId=str(zone["_id"]),
+ 50              zone=zone["name"],
+ 51              readings=len(series),
+ 52              targetMoisture=zone["moisture"]["max"],
+ 53              lowerMoisture=zone["moisture"]["min"],
+ 54          )
+ 55          if not series:
+ 56              return state
+ 57          values = [value for _, value in series]
+ 58          smoothed = smooth_series(values, self.settings.emaAlpha)
+ 59          current = smoothed[-1]
+ 60          state.rawMoisture = round(values[-1], 1)
+ 61          state.smoothedMoisture = round(current, 1)
+ 62          self._add_trend(state, self._drying_phase(zone, series, smoothed))
+ 63          need = water_need_liters(zone["areaM2"], zone["rootDepthM"], state.targetMoisture, current)
+ 64          limits = zone["limits"]
+ 65          plan = plan_watering(
+ 66              need, zone["nominalFlowLpm"], limits["maxLiters"], limits["maxMinutes"]
+ 67          )
+ 68          state.needLiters, state.planLiters = plan.need_liters, plan.liters
+ 69          state.planMinutes, state.cappedBy = plan.minutes, plan.capped_by
+ 70          return state
+ 71  
+ 72      def recommend(self, zone_id: ObjectId, locale: str = "uk") -> Recommendation:
+ 73          zone = self.zones.get_or_raise(zone_id)
+ 74          return self._recommend(zone, self.zone_state(zone), locale)
+ 75  
+ 76      def auto_water(
+ 77          self, zone_id: ObjectId, actor: Document, locale: str = "uk"
+ 78      ) -> AutoWateringResult:
+ 79          """Create an ``auto`` command when the recommendation says to water.
+ 80  
+ 81          The command goes through the same safety rules as a manual one.
+ 82          """
+ 83          zone = self.zones.get_or_raise(zone_id)
+ 84          recommendation = self._recommend(zone, self.zone_state(zone), locale)
+ 85          if recommendation.decision != "water":
+ 86              return AutoWateringResult(recommendation=recommendation)
+ 87          state = recommendation.state
+ 88          request = CommandRequest(
+ 89              WateringType.AUTO, state.planLiters, state.planMinutes, actor["username"]
+ 90          )
+ 91          request.author_id = actor["_id"]
+ 92          request.note = recommendation.reason
+ 93          command = WateringService(self.db).create_command(zone, request)
+ 94          return AutoWateringResult(
+ 95              recommendation=recommendation,
+ 96              wateringId=str(command["_id"]),
+ 97              status=command["status"],
+ 98          )
+Б.6 Планувальник поливу
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/services/scheduler_service.py#L33-L111
+ 33  def local_slot(
+ 34      now: datetime, timezone: str, days: list[int], start: str, window: timedelta
+ 35  ) -> str | None:
+ 36      """Slot key ``YYYY-MM-DDTHH:MM`` if the schedule starts within ``[start, start + window)``.
+ 37  
+ 38      ``days`` use 0 = Sunday … 6 = Saturday, Python uses 0 = Monday, hence the shift.
+ 39      """
+ 40      try:
+ 41          local = now.astimezone(ZoneInfo(timezone))
+ 42      except ZoneInfoNotFoundError:
+ 43          logger.warning("Unknown time zone %s, using UTC", timezone)
+ 44          local = now
+ 45      hour, minute = (int(part) for part in start.split(":"))
+ 46      begin = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+ 47      weekday = (begin.weekday() + 1) % 7
+ 48      if weekday in days and begin <= local < begin + window:
+ 49          return f"{begin:%Y-%m-%d}T{start}"
+ 50      return None
+ 51  
+ 52  
+ 53  class SchedulerService:
+ 54      def __init__(self, db: Database) -> None:
+ 55          self.db = db
+ 56          self.schedules = ScheduleRepository(db)
+ 57          self.zones = ZoneRepository(db)
+ 58          self.settings = SettingsService(db).get()
+ 59  
+ 60      def run_due(self, now: datetime | None = None, window_seconds: int = 120) -> SchedulerRun:
+ 61          """Create commands for every schedule due at ``now``."""
+ 62          now = now or utc_now()
+ 63          result = SchedulerRun(at=now, checked=0, created=0, skipped=0, rejected=0, duplicates=0)
+ 64          window = timedelta(seconds=window_seconds)
+ 65          for schedule in self.schedules.find({"active": True}):
+ 66              result.checked += 1
+ 67              zone = self.zones.get(schedule["zoneId"])
+ 68              if zone is None or not zone["active"]:
+ 69                  continue
+ 70              slot = local_slot(
+ 71                  now, zone["timezone"], schedule["days"], schedule["startTime"], window
+ 72              )
+ 73              if slot is None:
+ 74                  continue
+ 75              try:
+ 76                  outcome = self._launch(zone, schedule, slot, now)
+ 77              except DuplicateKeyError:
+ 78                  result.duplicates += 1
+ 79                  continue
+ 80              if outcome == "skipped":
+ 81                  result.skipped += 1
+ 82              elif outcome == WateringStatus.REJECTED:
+ 83                  result.rejected += 1
+ 84              else:
+ 85                  result.created += 1
+ 86          return result
+ 87  
+ 88      def _launch(self, zone: Document, schedule: Document, slot: str, now: datetime) -> str:
+ 89          request = CommandRequest(
+ 90              WateringType.SCHEDULED, schedule["planLiters"], schedule["planMinutes"], SCHEDULER_ACTOR
+ 91          )
+ 92          request.schedule_id, request.slot = schedule["_id"], slot
+ 93          request.author_id = schedule.get("createdBy")
+ 94          watering = WateringService(self.db)
+ 95          if self.settings.smartSchedules:
+ 96              state = IrrigationService(self.db).zone_state(zone, now)
+ 97              if state.needLiters is not None:
+ 98                  if state.planLiters <= 0:
+ 99                      watering.record_skip(
+100                          zone,
+101                          request,
+102                          "skip_soil_moist",
+103                          value=state.smoothedMoisture,
+104                          limit=state.targetMoisture,
+105                      )
+106                      return "skipped"
+107                  request.liters = min(schedule["planLiters"], state.planLiters)
+108                  needed_minutes = math.ceil(request.liters / zone["nominalFlowLpm"])
+109                  request.minutes = max(1, min(schedule["planMinutes"], needed_minutes))
+110                  request.note = f"smart: {state.smoothedMoisture} % → {state.targetMoisture} %"
+111          return watering.create_command(zone, request)["status"]
+Б.7 Добові агрегати
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/services/aggregation_service.py#L36-L104
+ 36      def build_day(self, day: date) -> int:
+ 37          """Rebuild aggregates of one UTC day; returns the number of zone rows."""
+ 38          start, end = day_bounds(day)
+ 39          label = day.isoformat()
+ 40          built_at = utc_now()
+ 41          self.db.readings.aggregate(
+ 42              [
+ 43                  {
+ 44                      "$match": {
+ 45                          "meta.type": SensorType.MOISTURE,
+ 46                          "meta.zoneId": {"$exists": True},
+ 47                          "time": {"$gte": start, "$lt": end},
+ 48                      }
+ 49                  },
+ 50                  {
+ 51                      "$group": {
+ 52                          "_id": "$meta.zoneId",
+ 53                          "avg": {"$avg": "$value"},
+ 54                          "min": {"$min": "$value"},
+ 55                          "max": {"$max": "$value"},
+ 56                          "count": {"$sum": 1},
+ 57                      }
+ 58                  },
+ 59                  {
+ 60                      "$project": {
+ 61                          "_id": 0,
+ 62                          "zoneId": "$_id",
+ 63                          "day": label,
+ 64                          "moistureAvg": {"$round": ["$avg", 1]},
+ 65                          "moistureMin": "$min",
+ 66                          "moistureMax": "$max",
+ 67                          "readings": "$count",
+ 68                          "builtAt": built_at,
+ 69                      }
+ 70                  },
+ 71                  {"$merge": MERGE_TARGET},
+ 72              ]
+ 73          )
+ 74          self.db.waterings.aggregate(
+ 75              [
+ 76                  {
+ 77                      "$match": {
+ 78                          "status": {"$in": list(FINISHED_WATERING_STATUSES)},
+ 79                          "startedAt": {"$gte": start, "$lt": end},
+ 80                      }
+ 81                  },
+ 82                  {
+ 83                      "$group": {
+ 84                          "_id": "$zoneId",
+ 85                          "liters": {"$sum": {"$ifNull": ["$usedLiters", 0]}},
+ 86                          "planLiters": {"$sum": "$planLiters"},
+ 87                          "runs": {"$sum": 1},
+ 88                      }
+ 89                  },
+ 90                  {
+ 91                      "$project": {
+ 92                          "_id": 0,
+ 93                          "zoneId": "$_id",
+ 94                          "day": label,
+ 95                          "liters": {"$round": ["$liters", 1]},
+ 96                          "planLiters": {"$round": ["$planLiters", 1]},
+ 97                          "runs": "$runs",
+ 98                          "builtAt": built_at,
+ 99                      }
+100                  },
+101                  {"$merge": MERGE_TARGET},
+102              ]
+103          )
+104          return self.db.zone_daily.count_documents({"day": label})
+Б.8 Резервне копіювання та відновлення
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/services/admin/backup_service.py#L41-L122
+ 41  class BackupService:
+ 42      def __init__(self, db: Database) -> None:
+ 43          self.db = db
+ 44  
+ 45      def create(self) -> BackupInfo:
+ 46          path = self._new_path(utc_now())
+ 47          names = sorted(set(self.db.list_collection_names()) - SKIPPED_COLLECTIONS)
+ 48          names = [name for name in names if not name.startswith("system.")]
+ 49          counts = {name: self.db[name].count_documents({}) for name in names}
+ 50          header = {
+ 51              "format": FORMAT,
+ 52              "version": VERSION,
+ 53              "createdAt": utc_now().isoformat(),
+ 54              "database": self.db.name,
+ 55              "collections": counts,
+ 56          }
+ 57          with gzip.open(path, "wt", encoding="utf-8") as stream:
+ 58              stream.write(json.dumps(header) + "\n")
+ 59              for name in names:
+ 60                  for document in self.db[name].find():
+ 61                      line = {"c": name, "d": document}
+ 62                      stream.write(json_util.dumps(line, json_options=CANONICAL_JSON_OPTIONS) + "\n")
+ 63          return self._info(path)
+ 64  
+ 65      def find_all(self) -> list[BackupInfo]:
+ 66          files = sorted(backup_dir().glob("aquazone-*.json.gz"), reverse=True)
+ 67          return [self._info(path) for path in files]
+ 68  
+ 69      def path_of(self, name: str) -> Path:
+ 70          """Resolve a backup name safely (no path traversal) or raise 404."""
+ 71          if not NAME_PATTERN.match(name):
+ 72              raise AppError("invalid_backup_name", status_code=400, name=name)
+ 73          path = backup_dir() / name
+ 74          if not path.is_file():
+ 75              raise NotFoundError("backup")
+ 76          return path
+ 77  
+ 78      def delete(self, name: str) -> None:
+ 79          self.path_of(name).unlink()
+ 80  
+ 81      def save_uploaded(self, content: bytes) -> BackupInfo:
+ 82          """Store a backup file sent by an administrator after checking its header."""
+ 83          path = self._new_path(utc_now())
+ 84          path.write_bytes(content)
+ 85          try:
+ 86              self._read(path)
+ 87          except AppError:
+ 88              path.unlink()
+ 89              raise
+ 90          return self._info(path)
+ 91  
+ 92      def restore(self, name: str) -> RestoreResult:
+ 93          header, documents = self._read(self.path_of(name))
+ 94          for collection in header["collections"]:
+ 95              self.db.drop_collection(collection)
+ 96          init_database(self.db)
+ 97          restored = {}
+ 98          for collection, items in documents.items():
+ 99              if items:
+100                  self.db[collection].insert_many(items, ordered=False)
+101              restored[collection] = len(items)
+102          return RestoreResult(name=name, collections=restored)
+103  
+104      @staticmethod
+105      def _read(path: Path) -> tuple[dict, dict[str, list]]:
+106          try:
+107              with gzip.open(path, "rt", encoding="utf-8") as stream:
+108                  header = json.loads(stream.readline())
+109                  if header.get("format") != FORMAT or header.get("version") != VERSION:
+110                      raise AppError("invalid_backup", status_code=422)
+111                  documents: dict[str, list] = {name: [] for name in header["collections"]}
+112                  for line in stream:
+113                      item = json_util.loads(line)
+114                      documents[item["c"]].append(item["d"])
+115          except (OSError, ValueError, KeyError) as error:
+116              raise AppError("invalid_backup", status_code=422) from error
+117          for name, count in header["collections"].items():
+118              if len(documents[name]) != count:
+119                  raise AppError("invalid_backup", status_code=422)
+120          return header, documents
+121  
+122      @staticmethod
+Б.9 Імпорт налаштувань
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/services/admin/transfer_service.py#L86-L137
+ 86      def import_config(self, raw: dict, author: Document) -> ImportResult:
+ 87          try:
+ 88              config = ConfigFile.model_validate(raw)
+ 89          except ValidationError as error:
+ 90              return ImportResult(
+ 91                  errors=[_short(item) for item in error.errors()[:MAX_REPORTED_ERRORS]]
+ 92              )
+ 93          result = ImportResult()
+ 94          if config.settings is not None:
+ 95              self.settings.replace(config.settings.model_dump())
+ 96              result.settingsApplied = True
+ 97          device_ids = {device["serial"]: device["_id"] for device in self.devices.find()}
+ 98          for zone in config.zones:
+ 99              self._import_zone(zone, device_ids, result)
+100          zone_ids = {zone["name"]: zone["_id"] for zone in self.zones.find()}
+101          for schedule in config.schedules:
+102              zone_id = zone_ids.get(schedule.zone)
+103              if zone_id is None:
+104                  result.errors.append(f"schedule '{schedule.name}': unknown zone '{schedule.zone}'")
+105                  continue
+106              fields = schedule.model_dump(exclude={"zone"}) | {"zoneId": zone_id}
+107              fields["days"] = sorted(set(fields["days"]))
+108              existing = self.schedules.collection.find_one(
+109                  {"zoneId": zone_id, "name": schedule.name}
+110              )
+111              if existing:
+112                  self.schedules.update(existing["_id"], fields)
+113                  result.schedulesUpdated += 1
+114              else:
+115                  self.schedules.insert(fields | {"createdBy": author["_id"]})
+116                  result.schedulesCreated += 1
+117          return result
+118  
+119      def _import_zone(self, zone: ConfigZone, device_ids: dict, result: ImportResult) -> None:
+120          fields = zone.model_dump(exclude={"deviceSerial"}, exclude_none=True)
+121          fields["sensors"] = [sensor.model_dump(exclude_none=True) for sensor in zone.sensors]
+122          fields["deviceId"], fields["valveChannel"] = None, None
+123          if zone.deviceSerial:
+124              if zone.deviceSerial in device_ids:
+125                  fields["deviceId"] = device_ids[zone.deviceSerial]
+126                  fields["valveChannel"] = zone.valveChannel
+127              else:
+128                  result.errors.append(
+129                      f"zone '{zone.name}': unknown device '{zone.deviceSerial}', left unbound"
+130                  )
+131          existing = self.zones.collection.find_one({"name": zone.name})
+132          if existing:
+133              self.zones.update(existing["_id"], fields)
+134              result.zonesUpdated += 1
+135          else:
+136              self.zones.insert(fields | {"createdAt": utc_now()})
+137              result.zonesCreated += 1
+Б.10 Сертифікати
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/services/admin/certificate_service.py#L34-L74
+ 34  class CertificateService:
+ 35      def generate_self_signed(self, request: CertificateRequest) -> CertificateInfo:
+ 36          """EC P-256 key and a self-signed certificate (for tests and local HTTPS)."""
+ 37          key = ec.generate_private_key(ec.SECP256R1())
+ 38          subject = x509.Name(
+ 39              [
+ 40                  x509.NameAttribute(NameOID.COMMON_NAME, request.commonName),
+ 41                  x509.NameAttribute(NameOID.ORGANIZATION_NAME, "AquaZone"),
+ 42              ]
+ 43          )
+ 44          now = datetime.now(UTC)
+ 45          alt_names = [x509.DNSName(name) for name in [request.commonName, *request.altNames]]
+ 46          certificate = (
+ 47              x509.CertificateBuilder()
+ 48              .subject_name(subject)
+ 49              .issuer_name(subject)
+ 50              .public_key(key.public_key())
+ 51              .serial_number(x509.random_serial_number())
+ 52              .not_valid_before(now - timedelta(minutes=1))
+ 53              .not_valid_after(now + timedelta(days=request.days))
+ 54              .add_extension(x509.SubjectAlternativeName(alt_names), critical=False)
+ 55              .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+ 56              .sign(key, hashes.SHA256())
+ 57          )
+ 58          key_pem = key.private_bytes(
+ 59              serialization.Encoding.PEM,
+ 60              serialization.PrivateFormat.PKCS8,
+ 61              serialization.NoEncryption(),
+ 62          )
+ 63          return self._store(certificate, key_pem)
+ 64  
+ 65      def upload(self, data: CertificateUpload) -> CertificateInfo:
+ 66          """Accept a certificate issued by a CA (e.g. Let's Encrypt) with its key."""
+ 67          try:
+ 68              certificate = x509.load_pem_x509_certificate(data.certificatePem.encode())
+ 69              key = serialization.load_pem_private_key(data.privateKeyPem.encode(), password=None)
+ 70          except ValueError as error:
+ 71              raise AppError("cert_invalid", status_code=422) from error
+ 72          if _public_bytes(key.public_key()) != _public_bytes(certificate.public_key()):
+ 73              raise AppError("cert_key_mismatch", status_code=422)
+ 74          return self._store(certificate, data.privateKeyPem.encode())
+Б.11 Права суб’єкта даних
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/services/privacy_service.py#L37-L84
+ 37  class PrivacyService:
+ 38      def __init__(self, db: Database) -> None:
+ 39          self.db = db
+ 40          self.users = UserRepository(db)
+ 41          self.sessions = SessionRepository(db)
+ 42          self.audit = AuditService(db)
+ 43  
+ 44      def export(self, user: Document) -> dict:
+ 45          """Everything the system stores about the user, in a portable form."""
+ 46          user_id = user["_id"]
+ 47          return to_plain(
+ 48              {
+ 49                  "exportedAt": utc_now().isoformat(),
+ 50                  "profile": {key: user.get(key) for key in PROFILE_FIELDS},
+ 51                  "activeSessions": self.sessions.count({"userId": user_id}),
+ 52                  "createdSchedules": list(
+ 53                      self.db.schedules.find({"createdBy": user_id}, {"name": 1, "zoneId": 1})
+ 54                  ),
+ 55                  "createdWaterings": list(
+ 56                      self.db.waterings.find(
+ 57                          {"createdBy": user_id}, {"zoneId": 1, "createdAt": 1, "status": 1}
+ 58                      ).limit(1000)
+ 59                  ),
+ 60                  "auditRecords": list(
+ 61                      self.db.audit_log.find({"actorId": user_id}, {"_id": 0, "actorId": 0})
+ 62                      .sort("at", -1)
+ 63                      .limit(1000)
+ 64                  ),
+ 65              }
+ 66          )
+ 67  
+ 68      def erase(self, user: Document, password: str) -> str:
+ 69          """Delete the account after the password is confirmed; returns the pseudonym."""
+ 70          if not verify_password(password, user["passwordHash"]):
+ 71              raise AuthError("invalid_credentials")
+ 72          if user["role"] == Role.ADMIN and self.users.count({"role": Role.ADMIN}) <= 1:
+ 73              raise ConflictError("last_admin")
+ 74          alias = pseudonym(user)
+ 75          self.db.waterings.update_many(
+ 76              {"log.actor": user["username"]},
+ 77              {"$set": {"log.$[entry].actor": alias}},
+ 78              array_filters=[{"entry.actor": user["username"]}],
+ 79          )
+ 80          self.audit.anonymize_actor(user["_id"], alias)
+ 81          self.sessions.delete_for_user(user["_id"])
+ 82          self.users.delete(user["_id"])
+ 83          self.audit.record(None, "gdpr.erase", alias)
+ 84          return alias
+Б.12 Параметри бізнес-логіки
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3/app/services/settings_service.py#L1-L47
+  1  """Business settings stored in MongoDB so that they change without a restart.
+  2  
+  3  Defaults come from environment variables (``Settings``) and from the model;
+  4  the document ``settings/business`` keeps only the values an administrator set.
+  5  """
+  6  
+  7  from pymongo.database import Database
+  8  
+  9  from app.core.config import get_settings
+ 10  from app.schemas.settings import BusinessSettings, BusinessSettingsUpdate
+ 11  from app.services.common import partial_changes
+ 12  
+ 13  DOCUMENT_ID = "business"
+ 14  
+ 15  
+ 16  class SettingsService:
+ 17      def __init__(self, db: Database) -> None:
+ 18          self.collection = db.settings
+ 19  
+ 20      def get(self) -> BusinessSettings:
+ 21          stored = self.collection.find_one({"_id": DOCUMENT_ID}) or {}
+ 22          stored.pop("_id", None)
+ 23          return BusinessSettings(**(_environment_defaults() | stored))
+ 24  
+ 25      def update(self, data: BusinessSettingsUpdate) -> BusinessSettings:
+ 26          changes = partial_changes(data)
+ 27          self.collection.update_one({"_id": DOCUMENT_ID}, {"$set": changes}, upsert=True)
+ 28          return self.get()
+ 29  
+ 30      def reset(self) -> BusinessSettings:
+ 31          self.collection.delete_one({"_id": DOCUMENT_ID})
+ 32          return self.get()
+ 33  
+ 34      def replace(self, values: dict) -> BusinessSettings:
+ 35          """Store a full set of values (used by import and restore)."""
+ 36          validated = BusinessSettings(**values).model_dump()
+ 37          self.collection.replace_one({"_id": DOCUMENT_ID}, validated, upsert=True)
+ 38          return self.get()
+ 39  
+ 40  
+ 41  def _environment_defaults() -> dict:
+ 42      settings = get_settings()
+ 43      return {
+ 44          "minTankLevelPercent": settings.min_tank_level_percent,
+ 45          "levelMaxAgeMinutes": settings.level_max_age_minutes,
+ 46          "schedulerEnabled": settings.scheduler_enabled,
+ 47      }
+Б.13 Результат запуску автоматичних тестів
+  1  ============================= test session starts ==============================
+  2  platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0 -- /home/karina/NURE/3rd year/1st semester/Аналіз та рефакторинг коду/AquaZoneLab/Lab3/.venv/bin/python
+  3  cachedir: .pytest_cache
+  4  rootdir: /home/karina/NURE/3rd year/1st semester/Аналіз та рефакторинг коду/AquaZoneLab/Lab3
+  5  configfile: pyproject.toml
+  6  testpaths: tests
+  7  plugins: anyio-4.16.0
+  8  collecting ... collected 83 items
+  9  
+ 10  tests/test_admin.py::test_admin_endpoints_need_admin_role PASSED         [  1%]
+ 11  tests/test_admin.py::test_settings_change_business_rule PASSED           [  2%]
+ 12  tests/test_admin.py::test_settings_validation PASSED                     [  3%]
+ 13  tests/test_admin.py::test_backup_and_restore_round_trip PASSED           [  4%]
+ 14  tests/test_admin.py::test_backup_download_upload_and_bad_names PASSED    [  6%]
+ 15  tests/test_admin.py::test_config_export_import_is_idempotent PASSED      [  7%]
+ 16  tests/test_admin.py::test_config_import_reports_errors PASSED            [  8%]
+ 17  tests/test_admin.py::test_readings_csv_export_and_import PASSED          [  9%]
+ 18  tests/test_admin.py::test_certificates_lifecycle PASSED                  [ 10%]
+ 19  tests/test_admin.py::test_certificate_upload_checks_key PASSED           [ 12%]
+ 20  tests/test_admin.py::test_audit_and_system_info PASSED                   [ 13%]
+ 21  tests/test_admin.py::test_gdpr_export_and_erasure PASSED                 [ 14%]
+ 22  tests/test_admin.py::test_last_admin_cannot_erase_self PASSED            [ 15%]
+ 23  tests/test_analytics.py::test_water_need_by_formula_one PASSED           [ 16%]
+ 24  tests/test_analytics.py::test_water_need_rejects_bad_geometry PASSED     [ 18%]
+ 25  tests/test_analytics.py::test_plan_is_capped_by_volume_and_duration PASSED [ 19%]
+ 26  tests/test_analytics.py::test_ema_follows_formula_two PASSED             [ 20%]
+ 27  tests/test_analytics.py::test_hampel_filter_removes_single_spike PASSED  [ 21%]
+ 28  tests/test_analytics.py::test_smoothing_is_not_triggered_by_spike PASSED [ 22%]
+ 29  tests/test_analytics.py::test_linear_trend_and_forecast PASSED           [ 24%]
+ 30  tests/test_analytics.py::test_plan_fact_tolerance_and_efficiency PASSED  [ 25%]
+ 31  tests/test_analytics.py::test_leak_is_flow_outside_runs PASSED           [ 26%]
+ 32  tests/test_analytics.py::test_clog_uses_flow_or_volume PASSED            [ 27%]
+ 33  tests/test_analytics.py::test_sensor_fault_needs_enough_water_and_no_gain PASSED [ 28%]
+ 34  tests/test_analytics.py::test_stuck_sensor PASSED                        [ 30%]
+ 35  tests/test_analytics.py::test_schedule_draft_fits_limits PASSED          [ 31%]
+ 36  tests/test_analytics.py::test_unit_conversion PASSED                     [ 32%]
+ 37  tests/test_auth_users.py::test_register_creates_viewer PASSED            [ 33%]
+ 38  tests/test_auth_users.py::test_duplicate_username_conflict PASSED        [ 34%]
+ 39  tests/test_auth_users.py::test_wrong_password_is_localized PASSED        [ 36%]
+ 40  tests/test_auth_users.py::test_logout_invalidates_token PASSED           [ 37%]
+ 41  tests/test_auth_users.py::test_missing_token PASSED                      [ 38%]
+ 42  tests/test_auth_users.py::test_viewer_cannot_create_zone PASSED          [ 39%]
+ 43  tests/test_auth_users.py::test_only_admin_manages_users PASSED           [ 40%]
+ 44  tests/test_auth_users.py::test_admin_cannot_change_own_role PASSED       [ 42%]
+ 45  tests/test_auth_users.py::test_user_changes_own_preferences PASSED       [ 43%]
+ 46  tests/test_auth_users.py::test_invalid_object_id PASSED                  [ 44%]
+ 47  tests/test_business_logic.py::test_state_uses_smoothing_and_formula PASSED [ 45%]
+ 48  tests/test_business_logic.py::test_recommendation_without_data_and_localized PASSED [ 46%]
+ 49  tests/test_business_logic.py::test_auto_watering_creates_command_through_rules PASSED [ 48%]
+ 50  tests/test_business_logic.py::test_auto_watering_skips_moist_zone PASSED [ 49%]
+ 51  tests/test_business_logic.py::test_auto_watering_respects_safety_rules PASSED [ 50%]
+ 52  tests/test_business_logic.py::test_local_slot_uses_zone_time_zone PASSED [ 51%]
+ 53  tests/test_business_logic.py::test_scheduler_creates_once_and_adapts_volume PASSED [ 53%]
+ 54  tests/test_business_logic.py::test_scheduler_skips_when_soil_is_moist PASSED [ 54%]
+ 55  tests/test_business_logic.py::test_anomalies_are_detected_once PASSED    [ 55%]
+ 56  tests/test_business_logic.py::test_sensor_fault_after_sufficient_watering PASSED [ 56%]
+ 57  tests/test_business_logic.py::test_efficiency_and_daily_aggregates PASSED [ 57%]
+ 58  tests/test_business_logic.py::test_assistant_explains_with_rules_and_drafts PASSED [ 59%]
+ 59  tests/test_business_logic.py::test_summary_in_imperial_units_and_sorting PASSED [ 60%]
+ 60  tests/test_rules.py::test_allowed_command_passes PASSED                  [ 61%]
+ 61  tests/test_rules.py::test_limits_are_inclusive PASSED                    [ 62%]
+ 62  tests/test_rules.py::test_each_rule_rejects[changes0-reject_zone_inactive] PASSED [ 63%]
+ 63  tests/test_rules.py::test_each_rule_rejects[changes1-reject_no_device] PASSED [ 65%]
+ 64  tests/test_rules.py::test_each_rule_rejects[changes2-reject_volume_limit] PASSED [ 66%]
+ 65  tests/test_rules.py::test_each_rule_rejects[changes3-reject_duration_limit] PASSED [ 67%]
+ 66  tests/test_rules.py::test_each_rule_rejects[changes4-reject_zone_busy] PASSED [ 68%]
+ 67  tests/test_rules.py::test_each_rule_rejects[changes5-reject_pump_busy] PASSED [ 69%]
+ 68  tests/test_rules.py::test_each_rule_rejects[changes6-reject_no_level] PASSED [ 71%]
+ 69  tests/test_rules.py::test_each_rule_rejects[changes7-reject_level_stale] PASSED [ 72%]
+ 70  tests/test_rules.py::test_each_rule_rejects[changes8-reject_low_level] PASSED [ 73%]
+ 71  tests/test_rules.py::test_inactive_zone_reported_before_limits PASSED    [ 74%]
+ 72  tests/test_waterings_device.py::test_full_cycle_and_plan_vs_fact PASSED  [ 75%]
+ 73  tests/test_waterings_device.py::test_conflicting_command_is_rejected_and_logged PASSED [ 77%]
+ 74  tests/test_waterings_device.py::test_limits_and_low_water PASSED         [ 78%]
+ 75  tests/test_waterings_device.py::test_stale_or_missing_level_blocks PASSED [ 79%]
+ 76  tests/test_waterings_device.py::test_pump_is_shared_by_device_zones PASSED [ 80%]
+ 77  tests/test_waterings_device.py::test_cancel_only_before_sending PASSED   [ 81%]
+ 78  tests/test_waterings_device.py::test_stop_request_reaches_device PASSED  [ 83%]
+ 79  tests/test_waterings_device.py::test_device_cannot_touch_foreign_command PASSED [ 84%]
+ 80  tests/test_waterings_device.py::test_finish_requires_volume PASSED       [ 85%]
+ 81  tests/test_waterings_device.py::test_telemetry_packet_is_idempotent PASSED [ 86%]
+ 82  tests/test_waterings_device.py::test_unknown_sensor_and_bad_values PASSED [ 87%]
+ 83  tests/test_waterings_device.py::test_device_token_checks PASSED          [ 89%]
+ 84  tests/test_waterings_device.py::test_device_reports_local_run PASSED     [ 90%]
+ 85  tests/test_zones_schedules.py::test_create_and_filter_zones PASSED       [ 91%]
+ 86  tests/test_zones_schedules.py::test_moisture_range_validated PASSED      [ 92%]
+ 87  tests/test_zones_schedules.py::test_duplicate_zone_name PASSED           [ 93%]
+ 88  tests/test_zones_schedules.py::test_valve_channel_rules PASSED           [ 95%]
+ 89  tests/test_zones_schedules.py::test_sensor_codes_are_unique PASSED       [ 96%]
+ 90  tests/test_zones_schedules.py::test_technician_adds_sensor_but_not_zone PASSED [ 97%]
+ 91  tests/test_zones_schedules.py::test_schedule_respects_zone_limits PASSED [ 98%]
+ 92  tests/test_zones_schedules.py::test_zone_with_history_cannot_be_deleted PASSED [100%]
+ 93  
+ 94  ============================= 83 passed in 26.30s ==============================

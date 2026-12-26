@@ -1,0 +1,7 @@
+# Wokwi for VS Code: build with "pio run -e wokwi", then "Wokwi: Start Simulator".
+# Potentiometers play the moisture sensors, the HC-SR04 distance sets the tank level,
+# LEDs show the valves and the pump, the red button is the local emergency stop.
+[wokwi]
+version = 1
+firmware = "../.pio/build/wokwi/firmware.bin"
+elf = "../.pio/build/wokwi/firmware.elf"

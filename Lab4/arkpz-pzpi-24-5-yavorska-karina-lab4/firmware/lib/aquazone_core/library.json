@@ -1,0 +1,7 @@
+{
+  "name": "aquazone_core",
+  "version": "1.0.0",
+  "description": "Platform independent logic of the AquaZone irrigation node",
+  "frameworks": "*",
+  "platforms": "*"
+}

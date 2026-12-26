@@ -1,0 +1,660 @@
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Катедра програмної інженерії
+ЗВІТ
+до лабораторної роботи № 4
+з дисципліни «Аналіз та рефакторинґ коду»
+на тему: «Розробка IoT клієнта (бізнес-логіки та функцій налаштування)»
+Виконала
+ст. гр. ПЗПІ-24-5
+Яворська Каріна
+Перевірив
+асистент катедри ПІ
+Дашенков Дмитро Сергійович
+Харків 2026
+
+1 ІСТОРІЯ ЗМІН
+Зміни, внесені до звіту під час виконання лабораторної роботи, наведено в таблиці 1.1.
+Таблиця 1.1 – Історія змін звіту
+№ | Дата | Версія звіту | Опис змін та виправлень
+1 | 08.12.2026 | 0.1 | Створено розділи «Завдання» та «Опис виконаної роботи»
+2 | 08.12.2026 | 0.2 | Додано опис налаштування, перевірки, висновки та додатки А і Б
+2 ЗАВДАННЯ
+Метою роботи є розроблення програмного забезпечення IoT-клієнта програмної системи для контролю системи зрошення AquaZone. Клієнт є вузлом керування на мікроконтролері ESP32, який вимірює вологість ґрунту, рівень води в баку та витрату, керує насосом і клапанами зон та взаємодіє із серверною частиною, розробленою в лабораторних роботах № 2 і № 3.
+Потрібно було розробити будову програмного забезпечення IoT-клієнта, створити UML-діаграму прецедентів і діаграму діяльності, реалізувати бізнес-логіку, тобто математичну обробку даних предметної області, та функції налаштування клієнта, і перевірити його роботу разом із сервером.
+3 ОПИС ВИКОНАНОЇ РОБОТИ
+3.1 Будова програмного забезпечення IoT-клієнта
+Прошивку написано мовою C++17 для фреймворку Arduino в середовищі PlatformIO. Код поділено на дві частини. Бібліотека aquazone_core містить усю логіку вузла і не залежить від Arduino: обробку вимірювань, автомат поливу, буфер телеметрії, налаштування, протокол обміну із сервером і головний цикл. Файл src/main.cpp лише пристосовує цю логіку до ESP32: читає АЦП, рахує імпульси витратомірів у перериваннях, перемикає реле, підключається до Wi-Fi, надсилає запити HTTP або HTTPS, зберігає налаштування в енергонезалежній пам’яті NVS і приймає команди через Bluetooth Low Energy.
+Межу між логікою і платформою задають чотири інтерфейси з файла Platform.h: Hal для датчиків, виконавчих пристроїв і годинника, Transport для запитів до сервера, Storage для збереження налаштувань і Logger для журналу. Клас Node отримує їх через конструктор, тому та сама логіка працює і на платі, і на комп’ютері. Для комп’ютера реалізовано симулятор з моделлю ґрунту й бака, клієнтом HTTP на сокетах POSIX і файлом налаштувань. Симулятор підключається до справжнього сервера, а модульні тести перевіряють логіку без обладнання.
+Бібліотека має такі модулі. Measurement перетворює сирі значення датчиків на фізичні величини і згладжує їх. WateringController є скінченним автоматом одного поливу з перевірками безпеки. TelemetryBuffer є кільцевим буфером вимірювань, які чекають на сервер. Config зберігає всі налаштування в таблиці ключів з перевіркою типу й діапазону. Json і Protocol формують і розбирають повідомлення REST API. Node об’єднує ці модулі в головний цикл. Для JSON написано власний невеликий модуль замість бібліотеки ArduinoJson, щоб логіка компілювалася на комп’ютері без залежностей від Arduino.
+3.2 Обладнання вузла
+Вузол обслуговує до чотирьох зон. Призначення виводів наведено в таблиці 3.1. Ємнісні датчики вологості підключено до входів АЦП першого блока, бо другий блок АЦП недоступний під час роботи Wi-Fi. Витратоміри на ефекті Голла дають імпульси, які рахуються обробниками переривань. Клапани і насос керуються через модуль реле, а рівень води вимірює ультразвуковий датчик над поверхнею води в баку.
+Таблиця 3.1 – Призначення виводів ESP32
+Елемент | Тип | Вивід ESP32
+Датчики вологості чотирьох зон | ємнісний v1.2, аналоговий | GPIO 36, 39, 34, 35
+Витратоміри чотирьох зон | YF-S201, 450 імпульсів на літр | GPIO 25, 26, 27, 14
+Клапани чотирьох зон | електромагнітні 12 В через реле | GPIO 16, 17, 18, 19
+Насос | реле | GPIO 23
+Датчик рівня в баку | ультразвуковий HC-SR04 | Trig GPIO 5, Echo GPIO 4
+Кнопка аварійної зупинки | кнопка на землю | GPIO 13
+Світлодіод стану | вбудований | GPIO 2
+3.3 Математична обробка вимірювань
+Ємнісний датчик дає менше значення АЦП у вологому ґрунті. Вологість обчислюється лінійною інтерполяцією між двома точками калібрування, які технік записує для кожного датчика:
+θ = (Rс − R) / (Rс − Rв) · 100 %,  (1)
+де θ є об’ємною вологістю ґрунту, %; R є значенням АЦП; Rс є значенням АЦП у сухому ґрунті або повітрі; Rв є значенням АЦП у воді або насиченому ґрунті. Результат обмежується діапазоном від 0 до 100 %, а калібрування вважається коректним лише за умови Rс > Rв.
+Рівень води в баку обчислюється за відстанню від датчика до поверхні. Відстань дорівнює D = t · 0,0343 / 2 см, де t є тривалістю відлуння, мкс, а 0,0343 см/мкс є швидкістю звуку. Рівень дорівнює:
+L = (Dп − D) / (Dп − Dн) · 100 %,  (2)
+де L є заповненням бака, %; Dп є відстанню до дна порожнього бака, см; Dн є відстанню до поверхні повного бака, см. Якщо відлуння не повернулося, вимір вважається відсутнім, і автомат поливу не запускає насос наосліп.
+Кожне вимірювання складається з серії з п’яти відліків, з яких береться медіана. Медіана відкидає поодинокий стрибок АЦП або хибне відлуння, а відліки без значення не враховуються. Вологість після цього згладжується експоненційним ковзним середнім:
+sₖ = α · θₖ + (1 − α) · sₖ₋₁,  (3)
+де θₖ є k-тим виміром вологості, %; sₖ є згладженим значенням, %; α є коефіцієнтом згладжування, за замовчуванням 0,3. Ті самі формули (1) і (3) з тими самими параметрами використовує сервер, тому значення на вузлі й на сервері узгоджені.
+Витратомір YF-S201 дає частоту f = 7,5 · Q Гц, тобто 450 імпульсів на літр. Об’єм поливу дорівнює V = N / K, де N є кількістю імпульсів від початку поливу, K є коефіцієнтом калібрування, імп/л. Витрата перераховується не частіше ніж раз на секунду, щоб часті виклики не робили її шумною:
+Q = 60 · n / (K · Δt),  (4)
+де Q є витратою, л/хв; n є кількістю імпульсів за вікно; Δt є тривалістю вікна, с. Різниця часу обчислюється в беззнаковій арифметиці, тому переповнення лічильника millis приблизно через 49 діб не порушує розрахунок. Реалізацію формул (1) до (4) наведено в лістингу Б.1.
+3.4 Розрахунок поливу без сервера
+Коли сервер недоступний, вузол сам вирішує, скільки води подати в зону. Для цього він використовує ту саму модель дефіциту вологості в кореневому шарі, що й сервер у лабораторній роботі № 3:
+V = A · d · (θц − θ) · 10,  (5)
+де V є потрібним об’ємом, л; A є площею зони, м²; d є глибиною кореневого шару, м; θц є цільовою вологістю зони, %; θ є поточною згладженою вологістю, %. Від’ємний дефіцит дає нульовий об’єм.
+Об’єм обмежується лімітом зони, а тривалість обчислюється як t = ⌈V / Q⌉ хвилин, де Q є номінальною витратою клапана. Якщо тривалість перевищує ліміт часу зони, тривалість дорівнює ліміту, а об’єм зменшується до Q · tmax. Тривалість самого поливу додатково обмежує автомат:
+Tmax = min(60 · tп · (1 + m / 100), 60 · Tа),  (6)
+де Tmax є граничною тривалістю поливу, с; tп є плановою тривалістю, хв; m є запасом часу, 20 %; Tа є абсолютним обмеженням будь-якого поливу, хв. Запас потрібен тому, що фактична витрата може бути трохи меншою за номінальну.
+3.5 Автомат поливу та безпека
+Один полив виконує скінченний автомат WateringController (лістинг Б.2) зі станами очікування, перевірки, поливу, завершення, зупинки й аварії. Насос спільний для всіх зон, тому одночасно активний лише один полив. Перед відкриттям клапана автомат перевіряє номер зони, ненульовий план, наявність виміру рівня і рівень, не нижчий за мінімальний. Під час поливу кожен прохід головного циклу перевіряє умови в порядку пріоритету, наведеному в таблиці 3.2.
+Таблиця 3.2 – Умови завершення поливу
+Умова | Кінцевий стан | Код причини
+Запит на зупинку від сервера, кнопки або консолі | stopped | server, button, console
+Рівень нижчий за мінімальний або датчик не відповідає | failed | low_level, no_level
+Подано плановий об’єм | finished | немає
+Вичерпано граничну тривалість за формулою (6) | finished | time_limit
+Витрата менша за мінімальну через задану кількість секунд | failed | no_flow
+Усі перевірки виконуються на вузлі без участі сервера, тому насос не працює всуху навіть під час обриву зв’язку. Кнопка аварійної зупинки обробляється перериванням із захистом від брязкоту контактів 250 мс. Кожна подія автомата, тобто початок, завершення, зупинка чи аварія, надсилається серверу. Для команди сервера це підтвердження з фактичним об’ємом і тривалістю, а для поливу, розпочатого самим вузлом, це звіт про локальний полив, з якого сервер створює запис у журналі поливів з типом local.
+3.6 Буферизація телеметрії та протокол обміну
+Вузол обмінюється із сервером повідомленнями JSON через REST API. Кожен запит містить токен пристрою в заголовку X-Device-Token. Вузол використовує чотири точки доступу: надсилання телеметрії, отримання команд, підтвердження команди і звіт про локальний полив. Відповідь на запит команд містить команду на запуск, список команд для зупинки та час сервера, за яким вузол встановлює годинник, якщо синхронізація NTP ще не відбулася.
+Вимірювання не надсилаються одразу, а потрапляють у кільцевий буфер на 2600 записів. Цього вистачає на добу роботи без зв’язку при дев’яти вимірюваннях кожні п’ять хвилин. Якщо буфер переповнено, найстаріший запис витісняється і враховується в лічильнику втрат. Під час звіту вузол бере до 100 найстаріших записів, присвоює пакету ідентифікатор із серійного номера, випадкового номера завантаження та порядкового номера і надсилає його (лістинг Б.3). Записи видаляються з буфера лише після відповіді сервера.
+Якщо сервер недоступний, наступна спроба надсилає той самий пакет з тим самим ідентифікатором. Сервер з лабораторної роботи № 2 зберігає ідентифікатори прийнятих пакетів, тому повторно надісланий пакет не дублює дані. Якщо сервер відхилив пакет, наприклад через невідомий код датчика, вузол записує причину в журнал і не блокує чергу. Підтвердження команд і звіти про локальні поливи накопичуються в окремій черзі до 50 повідомлень і доставляються перед кожним запитом команд.
+3.7 Автономна робота
+Вузол вважає себе відключеним, якщо сервер не відповідав довше за задану кількість хвилин, за замовчуванням 15. Після цього він сам керує поливом за налаштуваннями зон (лістинг Б.4). Для кожної зони, де згладжена вологість нижча за нижню межу, вузол обчислює об’єм і тривалість за формулою (5) з обмеженням лімітами і запускає полив з тими самими перевірками безпеки. Після автономного поливу зона пропускається 30 хвилин, щоб вода встигла просочитися і датчик показав справжню вологість. Після відновлення зв’язку вузол надсилає накопичені вимірювання та звіти про локальні поливи, і сервер отримує повну картину.
+3.8 Функції налаштування
+Усі налаштування вузла описано однією таблицею полів у модулі Config (лістинг Б.5). Кожне поле має текстовий ключ, тип, адресу значення та допустимий діапазон. Тип визначає розмір цілого числа під час запису, тому значення 16-бітового поля не може пошкодити сусідні дані. Ті самі ключі використовують консоль Serial, канал BLE мобільного застосунку та формат збереження в пам’яті, тому перевірка значень виконується в одному місці (лістинг Б.6). Основні групи налаштувань наведено в таблиці 3.3.
+Таблиця 3.3 – Групи налаштувань вузла
+Група | Приклади ключів | Призначення
+Мережа | wifi.ssid, wifi.pass, server.url | підключення до Wi-Fi і сервера
+Пристрій | device.token, device.serial | автентифікація на сервері
+Зони | ch1.moisture, ch1.dry, ch1.wet, ch1.min, ch1.target, ch1.area | коди датчиків, калібрування, межі, параметри формули (5)
+Бак | tank.code, tank.empty_cm, tank.full_cm | геометрія для формули (2)
+Безпека | safety.min_level, safety.max_minutes, safety.no_flow_s | умови з таблиці 3.2
+Обробка | ema.alpha, flow.k, sample.ms, report.ms | формули (3) і (4), періоди
+Автономія | auto.enabled, auto.offline_min | полив без сервера
+Команда set перевіряє тип і діапазон одного значення та одразу застосовує його. Команда save додатково перевіряє зв’язки між полями: точка мокрого ґрунту має бути меншою за точку сухого, нижня межа вологості меншою за цільову, повний бак ближчим до датчика за порожній, а адреса сервера має починатися з http:// або https://. Лише після цього налаштування записуються в NVS. Команда calibrate знімає медіану п’яти відліків АЦП і записує її як точку сухого або мокрого ґрунту, тобто технік калібрує датчик, просто опустивши його в сухий ґрунт чи воду. Команда run відкриває клапан для перевірки з тими самими умовами безпеки, а команда status показує вологість, рівень, витрату, стан поливу та заповнення буфера (лістинг Б.7).
+3.9 Захист даних і зв’язку
+Токен пристрою та пароль Wi-Fi є секретами. Команда get показує їх замаскованими, а в пам’ять вони записуються лише разом з рештою налаштувань. Сервер зберігає тільки хеш токена. Якщо адреса сервера починається з https://, вузол перевіряє сертифікат сервера за сертифікатом центру сертифікації, який технік один раз передає командою ca. Без такого сертифіката вузол відмовляється від з’єднання HTTPS, а не довіряє будь-якому сертифікату (лістинг Б.8). Сертифікат для тестового стенда можна створити функцією адміністрування з лабораторної роботи № 3.
+Канал BLE для мобільного застосунку побудовано за зразком сервісу Nordic UART: застосунок записує рядок команди в одну характеристику, а вузол надсилає відповідь повідомленнями іншої. Запис дозволено лише після сполучення з паролем, що захищає від підміни посередником. Обробник BLE працює в окремій задачі FreeRTOS, тому рядки передаються в головний цикл через чергу, захищену м’ютексом.
+3.10 Діаграми прецедентів і діяльності
+UML-діаграму прецедентів IoT-клієнта наведено на рисунку А.1. Технік через мобільний застосунок або консоль налаштовує вузол, калібрує датчик, перевіряє клапан і може аварійно зупинити полив кнопкою. Сервер отримує телеметрію, видає команди, отримує підтвердження і зупиняє полив. Таймер запускає вимірювання та автономний полив.
+Діаграму діяльності головного циклу наведено на рисунку А.2. Цикл рахує імпульси витратомірів, перевіряє кнопку, за розкладом вимірює вологість і рівень, оновлює автомат поливу, надсилає телеметрію, запитує команди і встановлює виходи. Діаграму діяльності виконання поливу з перевірками безпеки наведено на рисунку А.3.
+3.11 Перевірка роботи
+Логіку вузла перевірено 25 модульними тестами, які збираються компілятором g++ з прапорцями -Wall -Wextra -Wpedantic без попереджень (лістинг Б.9). Тести перевіряють формули (1) до (6), медіану з викидом і відсутнім значенням, переходи автомата за кожною умовою з таблиці 3.2, порядок і витіснення записів у буфері, формат пакетів, розбір відповіді сервера, перевірку налаштувань і маскування секретів. Сценарні тести запускають клас Node з імітацією обладнання та сервера і перевіряють синхронізацію годинника, повторне надсилання пакета з тим самим ідентифікатором після обриву зв’язку, виконання й підтвердження команди, зупинку за запитом сервера і кнопкою, автономний полив без сервера та команди консолі.
+Прошивку для ESP32 зібрано в PlatformIO для плати esp32dev і для симулятора Wokwi, де витрата імітується за станом клапана. Прошивка займає 1,58 МБ пам’яті програм, тому використано таблицю розділів huge_app з розділом програми 3 МБ, а оперативна пам’ять використовується на 20,7 %.
+Взаємодію із сервером перевірено симулятором вузла і сервером з лабораторної роботи № 3. Після запуску симулятор надіслав телеметрію чотирьох зон і бака, і сервер прийняв пакети. Команда поливу зони «Ягідник» на 3 л пройшла стани created, sent, started і finished, а в журналі поливів записано фактичний об’єм 3,0 л. Після команди sim leak 1 1.5 вузол передав витрату від 1,46 до 1,60 л/хв без поливу, і аналіз аномалій на сервері створив сповіщення «Можливий витік: витрата 1.46 л/хв без активного поливу» для зони «Теплиця 1».
+Для перевірки автономії граничний час без зв’язку зменшено командою set auto.offline_min 1, а вологість другої зони в моделі знижено до 20 %. Після зупинки сервера вузол через хвилину сам почав полив зони «Газон біля входу» з планом 100 л, тобто з обмеженням лімітом зони, і продовжував накопичувати вимірювання в буфері. Полив зупинено командою stop на 8,2 л. Після запуску сервера вузол доставив 180 накопичених вимірювань і звіт про локальний полив, а сервер створив запис поливу з типом local, станом stopped і фактичним об’ємом 8,2 л.
+4 ВИСНОВКИ
+Під час виконання лабораторної роботи розроблено IoT-клієнт програмної системи AquaZone на мікроконтролері ESP32. Логіку вузла відокремлено від платформи інтерфейсами, тому вона однаково працює на платі, у симуляторі на комп’ютері та в модульних тестах. Реалізовано математичну обробку даних предметної області: калібрування ємнісного датчика вологості, обчислення рівня води за відлунням, медіанну фільтрацію, експоненційне згладжування, обчислення витрати й об’єму за імпульсами та розрахунок потреби зони у воді за дефіцитом вологості.
+Скінченний автомат поливу захищає обладнання без участі сервера: не запускає насос без води чи без виміру рівня, зупиняє полив за об’ємом, граничним часом, відсутністю потоку, кнопкою або запитом сервера. Телеметрія не втрачається під час обриву зв’язку завдяки кільцевому буферу та повторному надсиланню пакетів з тим самим ідентифікатором, а без сервера вузол поливає зони автономно і згодом звітує про це. Функції налаштування об’єднано в одну таблицю ключів з перевіркою значень, доступну через консоль і BLE з паролем. Роботу перевірено 25 модульними тестами, збіркою для ESP32 і Wokwi та спільною роботою симулятора із сервером.
+ДОДАТОК А
+Графічні матеріали
+Рисунок А.1 – UML-діаграма прецедентів IoT-клієнта
+Рисунок А.2 – UML-діаграма діяльності: головний цикл вузла
+Рисунок А.3 – UML-діаграма діяльності: виконання поливу
+ДОДАТОК Б
+Програмний код
+Б.1 Обробка вимірювань і розрахунок поливу
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware/lib/aquazone_core/src/Measurement.cpp#L1-L78
+  1  #include "Measurement.h"
+  2  
+  3  #include <algorithm>
+  4  #include <cmath>
+  5  
+  6  namespace aquazone {
+  7  
+  8  namespace {
+  9  float clampPercent(float value) { return std::min(100.0f, std::max(0.0f, value)); }
+ 10  }  // namespace
+ 11  
+ 12  float MoistureCalibration::toPercent(float raw) const {
+ 13    if (!valid()) return NAN;
+ 14    return clampPercent((dryRaw - raw) / static_cast<float>(dryRaw - wetRaw) * 100.0f);
+ 15  }
+ 16  
+ 17  float TankGeometry::levelPercent(float distanceCm) const {
+ 18    if (!valid() || !std::isfinite(distanceCm) || distanceCm <= 0) return NAN;
+ 19    return clampPercent((emptyDistanceCm - distanceCm) / (emptyDistanceCm - fullDistanceCm) * 100);
+ 20  }
+ 21  
+ 22  float median(std::vector<float> samples) {
+ 23    samples.erase(std::remove_if(samples.begin(), samples.end(),
+ 24                                 [](float v) { return !std::isfinite(v); }),
+ 25                  samples.end());
+ 26    if (samples.empty()) return NAN;
+ 27    std::sort(samples.begin(), samples.end());
+ 28    size_t middle = samples.size() / 2;
+ 29    if (samples.size() % 2 == 1) return samples[middle];
+ 30    return (samples[middle - 1] + samples[middle]) / 2;
+ 31  }
+ 32  
+ 33  float Ema::add(float value) {
+ 34    if (!std::isfinite(value)) return value_;
+ 35    value_ = ready_ ? alpha_ * value + (1 - alpha_) * value_ : value;
+ 36    ready_ = true;
+ 37    return value_;
+ 38  }
+ 39  
+ 40  const uint32_t kFlowWindowMs = 1000;
+ 41  
+ 42  void FlowMeter::addPulses(uint32_t pulses, uint32_t nowMs) {
+ 43    totalPulses_ += pulses;
+ 44    windowPulses_ += pulses;
+ 45    if (!started_) {
+ 46      started_ = true;
+ 47      lastMs_ = nowMs;
+ 48      windowPulses_ = 0;
+ 49      return;
+ 50    }
+ 51    uint32_t elapsed = nowMs - lastMs_;  // unsigned arithmetic survives millis() overflow
+ 52    if (elapsed >= kFlowWindowMs) {
+ 53      rateLpm_ = windowPulses_ / pulsesPerLiter_ / (elapsed / 60000.0f);
+ 54      windowPulses_ = 0;
+ 55      lastMs_ = nowMs;
+ 56    }
+ 57  }
+ 58  
+ 59  float waterNeedLiters(float areaM2, float rootDepthM, float targetPercent, float currentPercent) {
+ 60    if (areaM2 <= 0 || rootDepthM <= 0 || !std::isfinite(currentPercent)) return 0;
+ 61    return areaM2 * rootDepthM * std::max(0.0f, targetPercent - currentPercent) * 10.0f;
+ 62  }
+ 63  
+ 64  LocalPlan planLocalRun(float needLiters, float nominalFlowLpm, float maxLiters,
+ 65                         uint16_t maxMinutes) {
+ 66    LocalPlan plan;
+ 67    if (needLiters <= 0 || nominalFlowLpm <= 0) return plan;
+ 68    plan.liters = std::min(needLiters, maxLiters);
+ 69    float minutes = std::ceil(plan.liters / nominalFlowLpm);
+ 70    if (minutes > maxMinutes) {
+ 71      minutes = maxMinutes;
+ 72      plan.liters = nominalFlowLpm * maxMinutes;
+ 73    }
+ 74    plan.minutes = static_cast<uint16_t>(minutes);
+ 75    return plan;
+ 76  }
+ 77  
+ 78  }  // namespace aquazone
+Б.2 Автомат поливу з перевірками безпеки
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware/lib/aquazone_core/src/WateringController.cpp#L30-L102
+ 30  uint32_t WateringController::timeLimitS() const {
+ 31    float planned = run_.planMinutes * 60.0f * (1 + limits_.timeMarginPercent / 100);
+ 32    return static_cast<uint32_t>(std::min(planned, limits_.maxMinutes * 60.0f));
+ 33  }
+ 34  
+ 35  RunEvent WateringController::start(const RunRequest& request, const Measurements& now,
+ 36                                     uint32_t nowMs) {
+ 37    RunEvent event;
+ 38    event.run = request;
+ 39    event.type = RunEventType::Failed;
+ 40    if (busy()) {
+ 41      event.note = "busy";
+ 42      return event;
+ 43    }
+ 44    run_ = request;
+ 45    state_ = RunState::Checking;
+ 46    if (request.channel < 1 || request.channel > limits_.channels) {
+ 47      event.note = "bad_channel";
+ 48    } else if (request.planLiters <= 0 || request.planMinutes == 0) {
+ 49      event.note = "empty_plan";
+ 50    } else if (!now.levelValid) {
+ 51      event.note = "no_level";  // never run the pump blind
+ 52    } else if (now.levelPercent < limits_.minLevelPercent) {
+ 53      event.note = "low_level";
+ 54    }
+ 55    if (!event.note.empty()) {
+ 56      state_ = RunState::Failed;
+ 57      return event;
+ 58    }
+ 59    state_ = RunState::Watering;
+ 60    startedMs_ = nowMs;
+ 61    stopReason_.clear();
+ 62    event.type = RunEventType::Started;
+ 63    return event;
+ 64  }
+ 65  
+ 66  void WateringController::requestStop(const std::string& reason) {
+ 67    if (busy() && stopReason_.empty()) stopReason_ = reason;
+ 68  }
+ 69  
+ 70  bool WateringController::update(const Measurements& now, uint32_t nowMs, RunEvent& event) {
+ 71    if (!busy()) return false;
+ 72    uint32_t elapsed = elapsedS(nowMs);
+ 73    if (!stopReason_.empty()) {
+ 74      event = finish(RunState::Stopped, RunEventType::Stopped, stopReason_, now, nowMs);
+ 75    } else if (!now.levelValid || now.levelPercent < limits_.minLevelPercent) {
+ 76      event = finish(RunState::Failed, RunEventType::Failed,
+ 77                     now.levelValid ? "low_level" : "no_level", now, nowMs);
+ 78    } else if (now.litersDelivered >= run_.planLiters) {
+ 79      event = finish(RunState::Finished, RunEventType::Finished, "", now, nowMs);
+ 80    } else if (elapsed >= timeLimitS()) {
+ 81      event = finish(RunState::Finished, RunEventType::Finished, "time_limit", now, nowMs);
+ 82    } else if (elapsed >= limits_.noFlowSeconds && now.flowLpm < limits_.minFlowLpm) {
+ 83      event = finish(RunState::Failed, RunEventType::Failed, "no_flow", now, nowMs);
+ 84    } else {
+ 85      return false;
+ 86    }
+ 87    return true;
+ 88  }
+ 89  
+ 90  RunEvent WateringController::finish(RunState state, RunEventType type, const std::string& note,
+ 91                                      const Measurements& now, uint32_t nowMs) {
+ 92    RunEvent event;
+ 93    event.type = type;
+ 94    event.run = run_;
+ 95    event.usedLiters = std::round(now.litersDelivered * 10) / 10;
+ 96    event.durationS = elapsedS(nowMs);
+ 97    event.note = note;
+ 98    state_ = state;
+ 99    return event;
+100  }
+101  
+102  }  // namespace aquazone
+Б.3 Надсилання телеметрії з повтором пакета
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware/lib/aquazone_core/src/Node.cpp#L157-L180
+157  void Node::sendTelemetry() {
+158    for (size_t batch = 0; batch < kMaxBatchesPerReport && buffer_.size() > 0; ++batch) {
+159      if (pendingPacketId_.empty()) {
+160        char id[48];
+161        std::snprintf(id, sizeof id, "%s-%08lx-%lu", config_.serial.c_str(),
+162                      static_cast<unsigned long>(bootId_),
+163                      static_cast<unsigned long>(++packetSequence_));
+164        pendingPacketId_ = id;
+165        pendingCount_ = std::min(kBatchSize, buffer_.size());
+166      }
+167      std::string body =
+168          telemetryJson(pendingPacketId_, kFirmwareVersion, buffer_.peek(pendingCount_), config_);
+169      HttpResponse response = transport_.send("POST", std::string(kApiPrefix) + "/telemetry", body);
+170      noteServer(response, hal_.millis());
+171      if (!response.reachedServer()) return;  // keep the same packet for the next try
+172      if (!response.ok()) {
+173        // The server rejected the data (e.g. unknown sensor code); do not block the queue.
+174        logger_.log("telemetry rejected " + std::to_string(response.status) + ": " + response.body);
+175      }
+176      buffer_.commit(pendingCount_);
+177      pendingPacketId_.clear();
+178      pendingCount_ = 0;
+179    }
+180  }
+Б.4 Автономний полив
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware/lib/aquazone_core/src/Node.cpp#L265-L287
+265  void Node::autonomy(uint32_t now) {
+266    if (!config_.autonomy || online() || controller_.busy()) return;
+267    if (now < config_.offlineMinutes * 60000UL) return;  // give the network a chance after boot
+268    for (uint8_t ch = 1; ch <= config_.channels; ++ch) {
+269      ChannelState& state = channels_[ch - 1];
+270      const ChannelConfig& settings = config_.channel[ch - 1];
+271      if (!state.moisture.ready() || state.moisture.value() >= settings.minPercent) continue;
+272      if (state.hadLocalRun && now - state.lastLocalRunEndMs < kLocalRunCooldownMs) continue;
+273      float need = waterNeedLiters(settings.areaM2, settings.rootDepthM, settings.targetPercent,
+274                                   state.moisture.value());
+275      LocalPlan plan =
+276          planLocalRun(need, settings.nominalFlowLpm, settings.maxLiters, settings.maxMinutes);
+277      if (plan.liters <= 0) continue;
+278      RunRequest request;
+279      request.channel = ch;
+280      request.planLiters = plan.liters;
+281      request.planMinutes = plan.minutes;
+282      request.source = RunSource::Local;
+283      logger_.log("offline: local watering of ch" + std::to_string(ch));
+284      startRun(request, now);
+285      return;  // one pump, one run
+286    }
+287  }
+Б.5 Таблиця налаштувань вузла
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware/lib/aquazone_core/src/Config.cpp#L27-L67
+ 27  // Table of all settings of a given config instance.
+ 28  std::vector<Field> fields(Config& c) {
+ 29    std::vector<Field> list = {
+ 30        {"wifi.ssid", Kind::Text, &c.wifiSsid, 0, 32},
+ 31        {"wifi.pass", Kind::Secret, &c.wifiPassword, 0, 64},
+ 32        {"server.url", Kind::Text, &c.serverUrl, 8, 120},
+ 33        {"device.token", Kind::Secret, &c.deviceToken, 0, 128},
+ 34        {"device.serial", Kind::Text, &c.serial, 4, 40},
+ 35        {"channels", Kind::U8, &c.channels, 1, kMaxChannels},
+ 36        {"tank.code", Kind::Text, &c.tankCode, 1, 32},
+ 37        {"tank.empty_cm", Kind::Float, &c.tankEmptyCm, 5, 500},
+ 38        {"tank.full_cm", Kind::Float, &c.tankFullCm, 2, 400},
+ 39        {"flow.k", Kind::Float, &c.pulsesPerLiter, 1, 10000},
+ 40        {"safety.min_level", Kind::Float, &c.minLevelPercent, 0, 100},
+ 41        {"safety.max_minutes", Kind::U16, &c.maxMinutes, 1, 240},
+ 42        {"safety.no_flow_s", Kind::U16, &c.noFlowSeconds, 5, 600},
+ 43        {"safety.min_flow", Kind::Float, &c.minFlowLpm, 0, 100},
+ 44        {"ema.alpha", Kind::Float, &c.emaAlpha, 0.05, 1},
+ 45        {"sample.ms", Kind::U32, &c.sampleMs, 500, 600000},
+ 46        {"report.ms", Kind::U32, &c.reportMs, 5000, 3600000},
+ 47        {"poll.ms", Kind::U32, &c.pollMs, 1000, 600000},
+ 48        {"auto.enabled", Kind::Bool, &c.autonomy, 0, 1},
+ 49        {"auto.offline_min", Kind::U16, &c.offlineMinutes, 1, 1440},
+ 50    };
+ 51    for (uint8_t i = 0; i < kMaxChannels; ++i) {
+ 52      ChannelConfig& ch = c.channel[i];
+ 53      std::string p = "ch" + std::to_string(i + 1) + ".";
+ 54      list.push_back({p + "moisture", Kind::Text, &ch.moistureCode, 1, 32});
+ 55      list.push_back({p + "flow", Kind::Text, &ch.flowCode, 1, 32});
+ 56      list.push_back({p + "dry", Kind::I32, &ch.dryRaw, 0, 4095});
+ 57      list.push_back({p + "wet", Kind::I32, &ch.wetRaw, 0, 4095});
+ 58      list.push_back({p + "min", Kind::Float, &ch.minPercent, 0, 100});
+ 59      list.push_back({p + "target", Kind::Float, &ch.targetPercent, 0, 100});
+ 60      list.push_back({p + "area", Kind::Float, &ch.areaM2, 0.1, 100000});
+ 61      list.push_back({p + "depth", Kind::Float, &ch.rootDepthM, 0.01, 3});
+ 62      list.push_back({p + "max_liters", Kind::Float, &ch.maxLiters, 0.1, 100000});
+ 63      list.push_back({p + "flow_lpm", Kind::Float, &ch.nominalFlowLpm, 0.01, 10000});
+ 64      list.push_back({p + "max_minutes", Kind::U16, &ch.maxMinutes, 1, 240});
+ 65    }
+ 66    return list;
+ 67  }
+Б.6 Перевірка та збереження налаштувань
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware/lib/aquazone_core/src/Config.cpp#L119-L199
+119  SetResult setValue(Config& config, const std::string& key, const std::string& value) {
+120    for (const Field& field : fields(config)) {
+121      if (field.key != key) continue;
+122      switch (field.kind) {
+123        case Kind::Text:
+124        case Kind::Secret:
+125          if (value.size() < field.min || value.size() > field.max) return SetResult::OutOfRange;
+126          *static_cast<std::string*>(field.target) = value;
+127          return SetResult::Ok;
+128        case Kind::Bool:
+129          if (value == "1" || value == "true" || value == "on") {
+130            *static_cast<bool*>(field.target) = true;
+131          } else if (value == "0" || value == "false" || value == "off") {
+132            *static_cast<bool*>(field.target) = false;
+133          } else {
+134            return SetResult::BadValue;
+135          }
+136          return SetResult::Ok;
+137        default: {
+138          double number;
+139          if (!parseNumber(value, number)) return SetResult::BadValue;
+140          bool integer = isInteger(field.kind);
+141          if (integer && number != std::floor(number)) return SetResult::BadValue;
+142          if (number < field.min || number > field.max) return SetResult::OutOfRange;
+143          if (integer) {
+144            storeInt(field.kind, field.target, static_cast<long>(number));
+145          } else {
+146            *static_cast<float*>(field.target) = static_cast<float>(number);
+147          }
+148          return SetResult::Ok;
+149        }
+150      }
+151    }
+152    return SetResult::UnknownKey;
+153  }
+154  
+155  bool getValue(const Config& config, const std::string& key, std::string& value,
+156                bool maskSecrets) {
+157    Config& mutableConfig = const_cast<Config&>(config);  // the table only reads here
+158    for (const Field& field : fields(mutableConfig)) {
+159      if (field.key != key) continue;
+160      switch (field.kind) {
+161        case Kind::Text: value = *static_cast<const std::string*>(field.target); break;
+162        case Kind::Secret: {
+163          const std::string& secret = *static_cast<const std::string*>(field.target);
+164          value = maskSecrets ? (secret.empty() ? "" : "******") : secret;
+165          break;
+166        }
+167        case Kind::Bool: value = *static_cast<const bool*>(field.target) ? "1" : "0"; break;
+168        case Kind::Float: value = formatFloat(*static_cast<const float*>(field.target)); break;
+169        default: value = std::to_string(loadInt(field.kind, field.target));
+170      }
+171      return true;
+172    }
+173    return false;
+174  }
+175  
+176  std::vector<std::string> configKeys(const Config& config) {
+177    std::vector<std::string> keys;
+178    for (const Field& field : fields(const_cast<Config&>(config))) keys.push_back(field.key);
+179    return keys;
+180  }
+181  
+182  std::vector<std::string> validate(const Config& config) {
+183    std::vector<std::string> problems;
+184    if (config.tankFullCm >= config.tankEmptyCm) {
+185      problems.push_back("tank.full_cm must be less than tank.empty_cm");
+186    }
+187    for (uint8_t i = 0; i < config.channels; ++i) {
+188      const ChannelConfig& ch = config.channel[i];
+189      std::string p = "ch" + std::to_string(i + 1);
+190      if (ch.wetRaw >= ch.dryRaw) problems.push_back(p + ".wet must be less than " + p + ".dry");
+191      if (ch.minPercent >= ch.targetPercent) {
+192        problems.push_back(p + ".min must be less than " + p + ".target");
+193      }
+194    }
+195    if (config.serverUrl.rfind("http://", 0) != 0 && config.serverUrl.rfind("https://", 0) != 0) {
+196      problems.push_back("server.url must start with http:// or https://");
+197    }
+198    return problems;
+199  }
+Б.7 Команди налаштування та обслуговування
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware/lib/aquazone_core/src/Node.cpp#L320-L399
+320  std::string Node::calibrate(const std::string& channelText, const std::string& point) {
+321    int ch = std::atoi(channelText.c_str());
+322    if (ch < 1 || ch > config_.channels || (point != "dry" && point != "wet")) {
+323      return "usage: calibrate <channel> dry|wet";
+324    }
+325    int raw = readMoistureMedian(static_cast<uint8_t>(ch));
+326    std::string key = "ch" + std::to_string(ch) + "." + point;
+327    SetResult result = setValue(config_, key, std::to_string(raw));
+328    if (result != SetResult::Ok) return std::string("error: ") + toString(result);
+329    channels_[ch - 1].moisture.reset();
+330    return key + " = " + std::to_string(raw) + " (use save to keep)";
+331  }
+332  
+333  std::string Node::handleCommand(const std::string& line) {
+334    std::vector<std::string> words = splitWords(line);
+335    if (words.empty()) return "";
+336    const std::string& command = words[0];
+337    if (command == "help") {
+338      return "status | get [key] | set <key> <value> | save | reset | calibrate <ch> dry|wet |\n"
+339             "run <ch> <liters> <minutes> | stop | raw | restart";
+340    }
+341    if (command == "status") return statusText();
+342    if (command == "get") {
+343      if (words.size() == 1) {
+344        std::string text;
+345        for (const std::string& key : configKeys(config_)) {
+346          std::string value;
+347          getValue(config_, key, value);
+348          text += key + "=" + value + "\n";
+349        }
+350        return text;
+351      }
+352      std::string value;
+353      return getValue(config_, words[1], value) ? words[1] + "=" + value : "error: unknown key";
+354    }
+355    if (command == "set" && words.size() >= 3) {
+356      std::string value = line.substr(line.find(words[1]) + words[1].size() + 1);
+357      SetResult result = setValue(config_, words[1], value);
+358      if (result != SetResult::Ok) return std::string("error: ") + toString(result);
+359      applyConfig();
+360      return "ok (use save to keep after restart)";
+361    }
+362    if (command == "save") {
+363      std::vector<std::string> problems = validate(config_);
+364      if (!problems.empty()) return "error: " + problems.front();
+365      return storage_.save(serialize(config_)) ? "saved" : "error: storage";
+366    }
+367    if (command == "reset") {
+368      config_ = Config();
+369      applyConfig();
+370      return "defaults restored (use save to keep)";
+371    }
+372    if (command == "calibrate" && words.size() == 3) return calibrate(words[1], words[2]);
+373    if (command == "run" && words.size() == 4) {
+374      // Technician's local valve test: same safety checks as any other run.
+375      RunRequest request;
+376      request.channel = static_cast<uint8_t>(std::atoi(words[1].c_str()));
+377      request.planLiters = static_cast<float>(std::atof(words[2].c_str()));
+378      request.planMinutes = static_cast<uint16_t>(std::atoi(words[3].c_str()));
+379      request.source = RunSource::Local;
+380      startRun(request, hal_.millis());
+381      return std::string("run ") + toString(controller_.state());
+382    }
+383    if (command == "stop") {
+384      controller_.requestStop("console");
+385      return "stop requested";
+386    }
+387    if (command == "raw") {
+388      std::string text;
+389      for (uint8_t ch = 1; ch <= config_.channels; ++ch) {
+390        text += "ch" + std::to_string(ch) + " raw " + std::to_string(hal_.readMoistureRaw(ch)) + "\n";
+391      }
+392      return text + format("tank distance %.1f cm", hal_.readTankDistanceCm());
+393    }
+394    if (command == "restart") {
+395      hal_.restart();
+396      return "restarting";
+397    }
+398    return "unknown command, try help";
+399  }
+Б.8 Захищений зв’язок із сервером і канал BLE
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware/src/main.cpp#L181-L285
+181  class EspTransport : public Transport {
+182   public:
+183    void configure(const std::string& baseUrl, const std::string& deviceToken) override {
+184      baseUrl_ = baseUrl;
+185      token_ = deviceToken;
+186      while (!baseUrl_.empty() && baseUrl_.back() == '/') baseUrl_.pop_back();
+187    }
+188  
+189    void setCaCertificate(const std::string& pem) { caPem_ = pem; }
+190  
+191    HttpResponse send(const char* method, const std::string& path, const std::string& body) override {
+192      HttpResponse response;
+193      response.status = -1;
+194      if (WiFi.status() != WL_CONNECTED) return response;
+195      bool secure = baseUrl_.rfind("https://", 0) == 0;
+196      if (secure && caPem_.empty()) {
+197        response.status = -2;  // refuse HTTPS without a trusted CA: no blind TLS
+198        return response;
+199      }
+200      WiFiClient plain;
+201      WiFiClientSecure tls;
+202      if (secure) tls.setCACert(caPem_.c_str());
+203      HTTPClient http;
+204      http.setTimeout(5000);
+205      std::string url = baseUrl_ + path;
+206      bool started = secure ? http.begin(tls, url.c_str()) : http.begin(plain, url.c_str());
+207      if (!started) return response;
+208      http.addHeader("X-Device-Token", token_.c_str());
+209      http.addHeader("Accept", "application/json");
+210      if (!body.empty()) http.addHeader("Content-Type", "application/json");
+211      int status = body.empty() ? http.sendRequest(method)
+212                                : http.sendRequest(method, (uint8_t*)body.data(), body.size());
+213      response.status = status;
+214      if (status > 0) response.body = http.getString().c_str();
+215      http.end();
+216      return response;
+217    }
+218  
+219   private:
+220    std::string baseUrl_;
+221    std::string token_;
+222    std::string caPem_;
+223  };
+224  
+225  class SerialLogger : public Logger {
+226   public:
+227    void log(const std::string& line) override {
+228      Serial.printf("[%lu] %s\n", static_cast<unsigned long>(::millis() / 1000), line.c_str());
+229    }
+230  };
+231  
+232  // ---------------------------------------------------------------- BLE settings channel
+233  
+234  // Lines written by the mobile app are queued here and handled in loop(),
+235  // because the BLE callback runs in another FreeRTOS task.
+236  std::deque<std::string> bleLines;
+237  SemaphoreHandle_t bleLock = nullptr;
+238  NimBLECharacteristic* bleTx = nullptr;
+239  
+240  class BleCommandCallbacks : public NimBLECharacteristicCallbacks {
+241    void onWrite(NimBLECharacteristic* characteristic) override {
+242      std::string line = characteristic->getValue();
+243      xSemaphoreTake(bleLock, portMAX_DELAY);
+244      if (bleLines.size() < 8) bleLines.push_back(line);
+245      xSemaphoreGive(bleLock);
+246    }
+247  };
+248  
+249  void startBle(const std::string& name) {
+250    bleLock = xSemaphoreCreateMutex();
+251    NimBLEDevice::init(name);
+252    NimBLEDevice::setSecurityAuth(true, true, true);  // bonding with passkey (MITM protection)
+253    NimBLEDevice::setSecurityPasskey(123456);
+254    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
+255    NimBLEServer* server = NimBLEDevice::createServer();
+256    NimBLEService* service = server->createService(kBleService);
+257    NimBLECharacteristic* rx = service->createCharacteristic(
+258        kBleRx, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC);
+259    rx->setCallbacks(new BleCommandCallbacks());
+260    bleTx = service->createCharacteristic(kBleTx, NIMBLE_PROPERTY::NOTIFY);
+261    service->start();
+262    NimBLEDevice::getAdvertising()->addServiceUUID(kBleService);
+263    NimBLEDevice::getAdvertising()->start();
+264  }
+265  
+266  bool takeBleLine(std::string& line) {
+267    if (bleLock == nullptr) return false;
+268    xSemaphoreTake(bleLock, portMAX_DELAY);
+269    bool has = !bleLines.empty();
+270    if (has) {
+271      line = bleLines.front();
+272      bleLines.pop_front();
+273    }
+274    xSemaphoreGive(bleLock);
+275    return has;
+276  }
+277  
+278  void bleAnswer(const std::string& text) {
+279    if (bleTx == nullptr) return;
+280    const size_t chunk = 180;  // fits a typical negotiated MTU
+281    for (size_t pos = 0; pos < text.size(); pos += chunk) {
+282      bleTx->setValue(text.substr(pos, chunk));
+283      bleTx->notify();
+284    }
+285  }
+Б.9 Результат запуску модульних тестів
+  1  $ make test
+  2  ./build/core_tests
+  3  PASS moisture_calibration_is_linear_and_clamped
+  4  PASS tank_level_from_distance
+  5  PASS median_ignores_spike_and_nan
+  6  PASS ema_follows_formula
+  7  PASS flow_meter_volume_and_rate
+  8  PASS water_need_and_local_plan
+  9  PASS controller_refuses_low_or_unknown_level
+ 10  PASS controller_finishes_by_volume
+ 11  PASS controller_time_limit_uses_margin
+ 12  PASS controller_stops_on_low_level_no_flow_and_request
+ 13  PASS buffer_keeps_order_and_drops_oldest
+ 14  PASS json_round_trip_and_errors
+ 15  PASS iso_time_both_ways
+ 16  PASS telemetry_packet_uses_sensor_codes
+ 17  PASS poll_answer_is_parsed
+ 18  PASS ack_json_contains_volume_only_at_the_end
+ 19  PASS config_values_are_validated
+ 20  PASS config_round_trip_masks_secrets_in_output
+ 21  PASS node_reports_telemetry_and_syncs_clock
+ 22  PASS node_resends_same_packet_after_network_failure
+ 23  PASS node_executes_server_command_and_acknowledges
+ 24  PASS node_stops_on_server_request
+ 25  PASS node_stops_on_local_button
+ 26  PASS node_waters_locally_when_offline
+ 27  PASS console_commands
+ 28  
+ 29  25 tests, 0 failed

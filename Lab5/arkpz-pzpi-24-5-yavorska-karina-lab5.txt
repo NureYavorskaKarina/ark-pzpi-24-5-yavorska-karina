@@ -1,0 +1,515 @@
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Катедра програмної інженерії
+ЗВІТ
+до лабораторної роботи № 5
+з дисципліни «Аналіз та рефакторинґ коду»
+на тему: «Розгортання програмної системи та демонстрація її роботи»
+Виконала
+ст. гр. ПЗПІ-24-5
+Яворська Каріна
+Перевірив
+асистент катедри ПІ
+Дашенков Дмитро Сергійович
+Харків 2026
+
+1 ІСТОРІЯ ЗМІН
+Зміни, внесені до звіту під час виконання лабораторної роботи, наведено в таблиці 1.1.
+Таблиця 1.1 – Історія змін звіту
+№ | Дата | Версія звіту | Опис змін та виправлень
+1 | 08.12.2026 | 0.1 | Створено розділи «Завдання» та «Опис виконаної роботи»
+2 | 08.12.2026 | 0.2 | Додано результати перевірки, висновки та додатки А і Б
+2 ЗАВДАННЯ
+Метою роботи є розгортання програмної системи для контролю системи зрошення AquaZone, перевірка й налаштування розгорнутої системи та демонстрація функціональності, описаної в розділі 2.2 документа Vision & Scope. Розгорнути потрібно серверну частину з бізнес-логікою та функціями адміністрування з лабораторної роботи № 3 і забезпечити її взаємодію з IoT-клієнтом з лабораторної роботи № 4.
+Перевірка має показати реалізовану бізнес-логіку, функції адміністрування серверної частини, функції налаштування IoT-клієнта і взаємодію IoT-клієнта та сервера.
+3 ОПИС ВИКОНАНОЇ РОБОТИ
+3.1 Архітектура розгортання
+Систему розгорнуто на сервері Linux у контейнерах Docker, якими керує Docker Compose (лістинг Б.1). Діаграму розгортання наведено на рисунку А.1. Стек складається з чотирьох сервісів. Сервіс mongo є базою даних MongoDB 8.0. Сервіс api є серверною частиною на FastAPI з лабораторної роботи № 3, разом із планувальником поливу, аналізом аномалій і добовими агрегатами, які працюють у фоновому циклі того самого процесу. Сервіс nginx є зворотним проксі, який приймає з’єднання HTTPS від користувачів і IoT-вузлів. Сервіс simulator є симулятором IoT-вузла з лабораторної роботи № 4 і запускається лише в профілі demo.
+Сервіси розділено на дві мережі. Мережа backend позначена як internal, тобто не має виходу за межі Docker, і в ній працюють лише MongoDB та серверна частина. Мережа frontend з’єднує Nginx, серверну частину та симулятор. Назовні публікуються тільки порти Nginx 8080 і 8443, а порт бази даних на хості не відкривається. Дані зберігаються в іменованих томах: mongo-data для бази, app-data для сертифікатів і резервних копій серверної частини, sim-data для налаштувань симульованого вузла. Тому оновлення або перестворення контейнерів не втрачає даних.
+Для кожного сервісу задано перевірку стану. MongoDB відповідає на команду ping, серверна частина відповідає на запит /api/v1/health, який перевіряє і базу даних, а Nginx перевіряє той самий запит через HTTPS. Залежності між сервісами чекають саме стану healthy, тому серверна частина не стартує раніше за базу, а Nginx раніше за серверну частину. Усі сервіси мають політику перезапуску unless-stopped і обмеження журналів 5 файлами по 10 МБ.
+3.2 Підготовка образів
+Образ серверної частини збирається з каталогу Lab3 на основі python:3.12-slim і займає 190 МБ. Під час розгортання виявилося, що в requirements.txt бракувало бібліотек cryptography та httpx: у середовищі розробки вони були встановлені разом з інструментами тестування, а в чистому образі імпорт сервісу сертифікатів і помічника завершився б помилкою. Ці бібліотеки додано до залежностей, а також додано пакет tzdata, бо в образі slim немає бази часових поясів, потрібної планувальнику. Серверна частина в контейнері працює від системного користувача aquazone без прав root, якому належить лише каталог /data.
+Образ симулятора збирається у два етапи. На першому етапі в образі з компілятором g++ збираються модульні тести логіки вузла й симулятор, і тести запускаються під час збирання, тому образ з помилковою логікою не буде створено. На другому етапі в мінімальний образ debian:bookworm-slim копіюється лише виконуваний файл, тож образ займає 78 МБ. Симулятор також працює від окремого користувача без прав root.
+Серверна частина запускається з одним робочим процесом uvicorn. Фоновий цикл планувальника працює всередині процесу, і кілька процесів запускали б його кілька разів. Повторного створення команди не сталося б завдяки унікальному індексу на розклад і слот, але зайва робота й конкуренція за індекс не потрібні.
+3.3 Конфігурація та секрети
+Усі параметри розгортання зберігаються у файлі .env, шаблоном якого є .env.example. Основні параметри наведено в таблиці 3.1. Сценарій deploy.sh під час першого запуску створює .env з випадковими паролями MongoDB та адміністратора, згенерованими openssl, і встановлює для файла права 600. Якщо в .env лишилося значення CHANGE_ME, розгортання зупиняється. Файл .env і каталог резервних копій внесено до .gitignore, тому секрети не потрапляють у репозиторій.
+Таблиця 3.1 – Параметри розгортання
+Параметр | Значення за замовчуванням | Призначення
+AQUAZONE_PUBLIC_HOST | localhost | ім’я сервера в сертифікаті
+HTTP_PORT, HTTPS_PORT | 8080, 8443 | порти Nginx на хості
+MONGO_ROOT_USER, MONGO_ROOT_PASSWORD | aquazone, випадковий | обліковий запис MongoDB
+AQUAZONE_ADMIN_USER, AQUAZONE_ADMIN_PASSWORD | admin, випадковий | перший адміністратор
+AQUAZONE_LLM_API_KEY | порожнє | пояснення помічника мовною моделлю
+SIM_DEVICE_TOKEN, SIM_SPEED | порожнє, 1 | токен і швидкість симулятора
+BACKUP_KEEP | 14 | кількість резервних копій
+Параметри бізнес-логіки, тобто пороги, коефіцієнт згладжування, допуски й увімкнення розумних розкладів, у .env не входять. Їх змінює адміністратор через API, а сервер зберігає їх у базі даних, як описано в лабораторній роботі № 3.
+3.4 Початкове налаштування
+Нова інсталяція не має жодного користувача, а самореєстрація створює лише роль viewer, тому першого адміністратора потрібно створити під час розгортання. Перед запуском сервера контейнер виконує два кроки. Сценарій scripts.init_db створює колекції, валідатори та індекси і безпечно запускається повторно. Сценарій provision.py (лістинг Б.3) створює адміністратора з параметрів .env, якщо в базі немає жодного адміністратора, і перевіряє пароль тими самими правилами, що й API. Якщо немає активного сертифіката, він створює самопідписаний сертифікат з ключем EC P-256 для імені з AQUAZONE_PUBLIC_HOST і активує його, щоб Nginx одразу працював через HTTPS. Обидва кроки використовують сервіси серверної частини, а не дублюють їхню логіку.
+3.5 Зворотний проксі та TLS
+Nginx (лістинг Б.2) приймає лише протоколи TLS 1.2 і 1.3 та переспрямовує запити HTTP на HTTPS кодом 301. До відповідей додаються заголовки Strict-Transport-Security, X-Content-Type-Options і X-Frame-Options. Nginx не повідомляє свою версію в заголовку Server. Для запиту входу діє обмеження 10 запитів на хвилину з однієї адреси з запасом 5 запитів, а надлишкові запити отримують код 429, що ускладнює підбір паролів. Розмір тіла запиту обмежено 64 МБ, щоб адміністратор міг завантажити резервну копію через API.
+Сертифікатом керує адміністратор через API з лабораторної роботи № 3: створює самопідписаний сертифікат або завантажує сертифікат центру сертифікації з ключем і активує його. Сервер копіює активну пару у файли server.crt і server.key тому app-data, який Nginx монтує лише для читання. Сценарій у контейнері Nginx раз на 30 секунд порівнює контрольну суму сертифіката, і після зміни перевіряє конфігурацію командою nginx -t та перечитує її без розриву з’єднань. Якщо новий сертифікат некоректний, Nginx працює зі старим.
+Під час перевірки виявилося, що Nginx визначає адресу сервісу api лише під час старту. Якщо контейнер серверної частини перестворити, наприклад після зміни .env, він може отримати іншу адресу, і Nginx почне повертати помилку 502. Тому в описі upstream задано сервер Docker DNS і параметр resolve, з яким Nginx 1.27 сам оновлює адресу. Після перестворення контейнера api перевірки проходять без перезапуску Nginx.
+3.6 Взаємодія IoT-клієнта та сервера
+Плата ESP32 звертається до сервера через Nginx за адресою https://<сервер>:8443 з токеном пристрою в заголовку X-Device-Token. Щоб вузол довіряв серверу, технік один раз передає йому сертифікат командою ca через Serial або BLE. Для самопідписаного сертифіката це сам сертифікат сервера, тому ім’я в AQUAZONE_PUBLIC_HOST має збігатися з адресою, яку вказано в налаштуванні server.url вузла. Самопідписаний сертифікат додатково містить імена localhost і host.wokwi.internal. Під останнім ім’ям симулятор Wokwi бачить комп’ютер, на якому він запущений, тому прошивку ESP32 у Wokwi можна підключити до розгорнутої системи через HTTPS з перевіркою сертифіката.
+Симулятор вузла у профілі demo працює в мережі frontend і звертається до серверної частини напряму за адресою http://api:8000, бо клієнт HTTP симулятора не підтримує TLS. Логіка вузла при цьому та сама, що й на ESP32. Сценарій demo-data.sh завантажує демонстраційні дані, записує в .env токен демонстраційного пристрою й запускає симулятор. Консоль вузла відкривається командою docker attach, і в ній доступні ті самі команди налаштування, що й через BLE. Файл налаштувань вузла зберігається в томі, а під час кожного старту оновлюються лише адреса сервера і токен.
+3.7 Резервне копіювання та відновлення
+Сценарій backup.sh створює повну копію: дамп бази даних утилітою mongodump у стиснений архів і архів тому app-data із сертифікатами та копіями, створеними через API. Після створення дамп перевіряється командою mongorestore --dryRun, бо копія, яку не можна прочитати, не є копією. Файли отримують права 600, а зберігаються лише останні BACKUP_KEEP копій. Сценарій призначено для щоденного запуску через cron.
+Сценарій restore.sh відновлює базу з архіву з параметром --drop і перезапускає серверну частину, щоб init_db відновив валідатори та індекси, якщо копія старша за поточну схему. Оскільки дія замінює дані, сценарій вимагає підтвердження. Перевірка: створено копію, видалено всі 29 записів журналу поливів, після відновлення кількість записів знову дорівнює 29, а часовий ряд readings відновився з 883 вимірюваннями. Ця копія доповнює резервне копіювання з лабораторної роботи № 3: адміністратор робить копії через API, а оператор сервера робить копії всієї інсталяції на рівні бази даних.
+3.8 Перевірка розгорнутої системи
+Сценарій check.sh (лістинг Б.5) перевіряє розгорнуту систему і завершується з кодом 1, якщо хоч одна перевірка не пройшла. Результат його запуску наведено в лістингу Б.7, а перелік перевірок у таблиці 3.2. Запити до API надсилаються з перевіркою сертифіката: сценарій бере активний сертифікат з тому і використовує його як довірений, тому перевіряється справжнє з’єднання TLS, а не з’єднання з вимкненою перевіркою.
+Таблиця 3.2 – Перевірки розгорнутої системи
+Група | Що перевіряється | Результат
+Контейнери | стан healthy трьох сервісів, порт MongoDB не опубліковано | пройдено
+TLS | сертифікат і строк дії, HTTPS з перевіркою сертифіката, відмова TLS 1.1, підтримка TLS 1.3 | пройдено
+HTTP | переспрямування 301 на HTTPS, заголовки безпеки, прихована версія Nginx | пройдено
+Застосунок | стан бази даних, вхід адміністратора, стан системи, параметри бізнес-логіки, сертифікати | пройдено
+Доступ | запити до API адміністратора без токена і до API пристрою без токена пристрою повертають 401 | пройдено
+Окремо перевірено обмеження входу: шість хибних спроб поспіль отримали відповідь 401, а наступні три отримали 429. Також перевірено заміну сертифіката: після активації через API нового сертифіката для імені aquazone.local Nginx через 30 секунд почав видавати саме його, а в журналі Nginx з’явився запис про завантаження нового сертифіката.
+3.9 Демонстрація функціональності
+Функціональність з розділу 2.2 документа Vision & Scope демонструється на розгорнутій системі через Swagger UI за адресою https://localhost:8443/docs і через консоль симульованого вузла. Відповідність функцій і способу демонстрації наведено в таблиці 3.3. Вебклієнт і мобільний застосунок не входять до цих лабораторних робіт, тому функції користувачів показано через API, а функції мобільного обслуговування показано командами консолі, які мобільний застосунок надсилає через BLE.
+Таблиця 3.3 – Демонстрація головної функціональності
+Функція | Що показано
+MF-1 Опис об’єкта | зони, датчики, пристрій і бак, прив’язка каналів вузла до зон
+MF-2 Розклади | розклади зон, запуск планувальника, пропуск поливу за вологим ґрунтом
+MF-3 Команди з перевіркою | відмова за низьким рівнем бака і лімітами, журнал станів команди
+MF-4 Ручний запуск і зупинка | команда оператора на 3 л виконана вузлом, аварійна зупинка на 7,1 л
+MF-5 Телеметрія | пакети вузла кожні 30 с, стан зони зі згладженою вологістю і трендом
+MF-6 Архів і план/факт | журнал поливів, добові агрегати, ефективність і відхилення плану
+MF-7 Аномалії | витік, створений командою симулятора, і засмічення в демонстраційних даних
+MF-8 Помічник | пояснення стану зони і чернетка розкладу
+MF-9 Автономія вузла | захист від роботи без води і без потоку, кнопка, полив без сервера
+MF-10 Мобільне обслуговування | калібрування датчика і перевірка клапана командами консолі
+MF-11 Адміністрування | користувачі, параметри, копії, експорт, сертифікати, токени, аудит
+Повний цикл взаємодії перевірено на розгорнутій системі. Оператор через HTTPS створив команду поливу зони «Ягідник» на 3 л, симульований вузол отримав її під час опитування, відкрив клапан і після подачі 3,0 л підтвердив завершення, а сервер зберіг стани created, sent, started і finished. Для команди на 100 л оператор надіслав аварійну зупинку з причиною, вузол зупинив полив під час наступного опитування на 7,1 л, і в журналі команди записано стани stop_requested та stopped. Запуск планувальника на момент 14.12.2026 04:00 UTC, тобто понеділок 06:00 за київським часом, створив чотири команди за розкладами зон, і вузол почав виконувати першу з них. На тій самій системі перевірено рекомендацію, аналіз аномалій, ефективність поливів, пояснення помічника, резервну копію через API, експорт налаштувань і журнал аудиту.
+4 ВИСНОВКИ
+Під час виконання лабораторної роботи розгорнуто програмну систему AquaZone у Docker Compose: базу даних MongoDB з автентифікацією в ізольованій мережі, серверну частину без прав root, зворотний проксі Nginx з TLS 1.2 і 1.3 та симулятор IoT-вузла для демонстрації. Розгортання виконується одним сценарієм, який створює секрети, збирає образи, чекає готовності сервісів і перевіряє результат. Перший адміністратор і сертифікат створюються автоматично, а сертифікат адміністратор замінює через API без перезапуску проксі.
+Розроблено сценарії перевірки, резервного копіювання з перевіркою дампу та відновлення. Розгортання виявило недоліки, непомітні в середовищі розробки: відсутні залежності в requirements.txt, відсутню базу часових поясів в образі та застаріле визначення адреси серверної частини в Nginx. Усі ці недоліки виправлено. На розгорнутій системі перевірено всі пункти головної функціональності, зокрема повний цикл команди між сервером і IoT-клієнтом через HTTPS.
+ДОДАТОК А
+Графічні матеріали
+Рисунок А.1 – UML-діаграма розгортання програмної системи
+ДОДАТОК Б
+Програмний код
+Б.1 Опис сервісів Docker Compose
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab5/arkpz-pzpi-24-5-yavorska-karina-lab5/docker-compose.yml#L1-L115
+  1  # AquaZone production stack: MongoDB, API (Lab3), Nginx with TLS, IoT node simulator (Lab4).
+  2  #   ./scripts/deploy.sh          first start and updates
+  3  #   ./scripts/check.sh           checks of the running system
+  4  #   ./scripts/demo-data.sh       demo data and the simulated IoT node (profile "demo")
+  5  name: aquazone
+  6  
+  7  x-logging: &logging
+  8    driver: json-file
+  9    options:
+ 10      max-size: "10m"
+ 11      max-file: "5"
+ 12  
+ 13  services:
+ 14    mongo:
+ 15      image: mongo:8.0
+ 16      restart: unless-stopped
+ 17      environment:
+ 18        MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:?set in .env}
+ 19        MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set in .env}
+ 20      volumes:
+ 21        - mongo-data:/data/db
+ 22      networks: [backend]
+ 23      healthcheck:
+ 24        test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+ 25        interval: 10s
+ 26        timeout: 5s
+ 27        retries: 6
+ 28        start_period: 20s
+ 29      logging: *logging
+ 30  
+ 31    api:
+ 32      build: ../../Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3
+ 33      image: aquazone-api:1.1.0
+ 34      restart: unless-stopped
+ 35      environment:
+ 36        AQUAZONE_MONGO_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
+ 37        AQUAZONE_DB_NAME: ${AQUAZONE_DB_NAME:-aquazone}
+ 38        AQUAZONE_DATA_DIR: /data
+ 39        AQUAZONE_SCHEDULER: "1"
+ 40        AQUAZONE_LLM_API_KEY: ${AQUAZONE_LLM_API_KEY:-}
+ 41        AQUAZONE_ADMIN_USER: ${AQUAZONE_ADMIN_USER:-}
+ 42        AQUAZONE_ADMIN_PASSWORD: ${AQUAZONE_ADMIN_PASSWORD:-}
+ 43        AQUAZONE_PUBLIC_HOST: ${AQUAZONE_PUBLIC_HOST:-localhost}
+ 44        TZ: UTC
+ 45      # One worker: the scheduler loop runs inside the process and must not run twice.
+ 46      command: >
+ 47        sh -c "python -m scripts.init_db && python -m provision &&
+ 48               exec uvicorn app.main:app --host 0.0.0.0 --port 8000
+ 49               --proxy-headers --forwarded-allow-ips='*' --workers 1"
+ 50      volumes:
+ 51        - app-data:/data
+ 52        - ./provision/provision.py:/srv/provision.py:ro
+ 53      networks: [backend, frontend]
+ 54      depends_on:
+ 55        mongo:
+ 56          condition: service_healthy
+ 57      logging: *logging
+ 58  
+ 59    nginx:
+ 60      image: nginx:1.27-alpine
+ 61      restart: unless-stopped
+ 62      environment:
+ 63        HTTPS_PORT: ${HTTPS_PORT:-8443}
+ 64      ports:
+ 65        - "${HTTP_PORT:-8080}:80"
+ 66        - "${HTTPS_PORT:-8443}:443"
+ 67      volumes:
+ 68        - ./nginx/aquazone.conf.template:/etc/nginx/templates/default.conf.template:ro
+ 69        - ./nginx/40-reload-on-new-certificate.sh:/docker-entrypoint.d/40-reload-on-new-certificate.sh:ro
+ 70        - app-data:/data:ro
+ 71      networks: [frontend]
+ 72      depends_on:
+ 73        api:
+ 74          condition: service_healthy
+ 75      healthcheck:
+ 76        test: ["CMD", "wget", "-q", "--no-check-certificate", "-O", "/dev/null", "https://127.0.0.1/api/v1/health"]
+ 77        interval: 15s
+ 78        timeout: 5s
+ 79        retries: 3
+ 80      logging: *logging
+ 81  
+ 82    simulator:
+ 83      profiles: [demo]
+ 84      build:
+ 85        context: ../../Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware
+ 86        dockerfile: ../../../Lab5/arkpz-pzpi-24-5-yavorska-karina-lab5/simulator/Dockerfile
+ 87        additional_contexts:
+ 88          deploy: ./simulator
+ 89      image: aquazone-node-sim:1.0.0
+ 90      restart: unless-stopped
+ 91      # The console of the node: docker attach aquazone-simulator-1 (detach: Ctrl+P, Ctrl+Q).
+ 92      stdin_open: true
+ 93      tty: true
+ 94      environment:
+ 95        SERVER_URL: http://api:8000
+ 96        DEVICE_TOKEN: ${SIM_DEVICE_TOKEN:-}
+ 97        SIM_SPEED: ${SIM_SPEED:-1}
+ 98      volumes:
+ 99        - sim-data:/var/lib/aquazone
+100      networks: [frontend]
+101      depends_on:
+102        api:
+103          condition: service_healthy
+104      logging: *logging
+105  
+106  networks:
+107    # MongoDB is reachable only from the API: the network has no route outside.
+108    backend:
+109      internal: true
+110    frontend:
+111  
+112  volumes:
+113    mongo-data:
+114    app-data:
+115    sim-data:
+Б.2 Конфігурація Nginx
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab5/arkpz-pzpi-24-5-yavorska-karina-lab5/nginx/aquazone.conf.template#L1-L63
+  1  # Reverse proxy of AquaZone: TLS termination, redirect from HTTP, security headers,
+  2  # a rate limit for login. ${HTTPS_PORT} is substituted by the Nginx image on start.
+  3  
+  4  server_tokens off;
+  5  limit_req_zone $binary_remote_addr zone=login:10m rate=10r/m;
+  6  
+  7  # Docker DNS: the address of "api" is looked up again when the container is recreated.
+  8  resolver 127.0.0.11 valid=10s ipv6=off;
+  9  
+ 10  upstream aquazone_api {
+ 11      zone aquazone_api 64k;
+ 12      server api:8000 resolve;
+ 13      keepalive 16;
+ 14  }
+ 15  
+ 16  server {
+ 17      listen 80;
+ 18      server_name _;
+ 19      location / {
+ 20          return 301 https://$host:${HTTPS_PORT}$request_uri;
+ 21      }
+ 22  }
+ 23  
+ 24  server {
+ 25      listen 443 ssl;
+ 26      http2 on;
+ 27      server_name _;
+ 28  
+ 29      # The active certificate is managed by the administrator through the API
+ 30      # (POST /admin/certificates/.../activate); 40-reload-on-new-certificate.sh reloads Nginx.
+ 31      ssl_certificate     /data/certs/server.crt;
+ 32      ssl_certificate_key /data/certs/server.key;
+ 33      ssl_protocols       TLSv1.2 TLSv1.3;
+ 34      ssl_prefer_server_ciphers off;
+ 35      ssl_session_cache   shared:TLS:10m;
+ 36      ssl_session_timeout 1d;
+ 37  
+ 38      add_header Strict-Transport-Security "max-age=31536000" always;
+ 39      add_header X-Content-Type-Options "nosniff" always;
+ 40      add_header X-Frame-Options "DENY" always;
+ 41      add_header Referrer-Policy "no-referrer" always;
+ 42  
+ 43      # Backups are uploaded through the API.
+ 44      client_max_body_size 64m;
+ 45  
+ 46      proxy_http_version 1.1;
+ 47      proxy_set_header Connection "";
+ 48      proxy_set_header Host $host;
+ 49      proxy_set_header X-Real-IP $remote_addr;
+ 50      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+ 51      proxy_set_header X-Forwarded-Proto https;
+ 52      proxy_read_timeout 120s;
+ 53  
+ 54      location = /api/v1/auth/login {
+ 55          limit_req zone=login burst=5 nodelay;
+ 56          limit_req_status 429;
+ 57          proxy_pass http://aquazone_api;
+ 58      }
+ 59  
+ 60      location / {
+ 61          proxy_pass http://aquazone_api;
+ 62      }
+ 63  }
+Б.3 Початкове налаштування
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab5/arkpz-pzpi-24-5-yavorska-karina-lab5/provision/provision.py#L1-L62
+  1  """Provisioning of a fresh installation; safe to run on every start.
+  2  
+  3  1. If the database has no administrator, creates one from AQUAZONE_ADMIN_USER and
+  4     AQUAZONE_ADMIN_PASSWORD (the password is checked by the same rules as in the API).
+  5  2. If there is no active TLS certificate, generates a self-signed one for
+  6     AQUAZONE_PUBLIC_HOST and activates it, so Nginx can start with HTTPS at once.
+  7     The administrator later replaces it through POST /admin/certificates/upload.
+  8  
+  9  Usage inside the API container: ``python -m provision``.
+ 10  """
+ 11  
+ 12  import os
+ 13  import sys
+ 14  
+ 15  from pydantic import ValidationError
+ 16  
+ 17  from app.db.client import get_database
+ 18  from app.models.enums import Role
+ 19  from app.schemas.admin import CertificateRequest
+ 20  from app.schemas.users import UserCreate
+ 21  from app.services.admin.certificate_service import ACTIVE_NAME, CertificateService, cert_dir
+ 22  from app.services.auth_service import new_user_document
+ 23  
+ 24  
+ 25  def ensure_admin() -> str:
+ 26      users = get_database().users
+ 27      if users.count_documents({"role": Role.ADMIN}, limit=1):
+ 28          return "administrator exists"
+ 29      username = os.environ.get("AQUAZONE_ADMIN_USER", "")
+ 30      password = os.environ.get("AQUAZONE_ADMIN_PASSWORD", "")
+ 31      if not username or not password:
+ 32          return "no administrator: set AQUAZONE_ADMIN_USER and AQUAZONE_ADMIN_PASSWORD"
+ 33      try:
+ 34          data = UserCreate(
+ 35              username=username, fullName="Адміністратор", password=password, role=Role.ADMIN
+ 36          )
+ 37      except ValidationError as error:
+ 38          raise SystemExit(f"provision: bad administrator settings: {error}") from error
+ 39      fields = data.model_dump(exclude={"role"}, exclude_none=True)
+ 40      users.insert_one(new_user_document(fields, Role.ADMIN))
+ 41      return f"administrator '{username}' created"
+ 42  
+ 43  
+ 44  def ensure_certificate() -> str:
+ 45      if (cert_dir() / f"{ACTIVE_NAME}.crt").exists():
+ 46          return "certificate exists"
+ 47      host = os.environ.get("AQUAZONE_PUBLIC_HOST", "localhost")
+ 48      service = CertificateService()
+ 49      # host.wokwi.internal is the name of this computer for an ESP32 running in Wokwi.
+ 50      alt_names = [name for name in ("localhost", "host.wokwi.internal") if name != host]
+ 51      info = service.generate_self_signed(CertificateRequest(commonName=host, altNames=alt_names))
+ 52      service.activate(info.name)
+ 53      return f"self-signed certificate for {host} activated, valid until {info.notAfter:%Y-%m-%d}"
+ 54  
+ 55  
+ 56  def main() -> None:
+ 57      for step in (ensure_admin, ensure_certificate):
+ 58          print(f"provision: {step()}", file=sys.stderr)
+ 59  
+ 60  
+ 61  if __name__ == "__main__":
+ 62      main()
+Б.4 Сценарій розгортання
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab5/arkpz-pzpi-24-5-yavorska-karina-lab5/scripts/deploy.sh#L1-L46
+  1  #!/usr/bin/env bash
+  2  # First deployment and updates of AquaZone.
+  3  #   ./scripts/deploy.sh            build images, start or update the stack, run the checks
+  4  # On the first run .env is created from .env.example with random passwords.
+  5  set -euo pipefail
+  6  cd "$(dirname "$0")/.."
+  7  
+  8  need() { command -v "$1" >/dev/null || { echo "missing: $1" >&2; exit 1; }; }
+  9  need docker
+ 10  need openssl
+ 11  need curl
+ 12  docker compose version >/dev/null
+ 13  
+ 14  secret() { openssl rand -base64 24 | tr -d '/+=' | cut -c1-24; }
+ 15  
+ 16  if [[ ! -f .env ]]; then
+ 17    cp .env.example .env
+ 18    sed -i "s/^MONGO_ROOT_PASSWORD=CHANGE_ME$/MONGO_ROOT_PASSWORD=$(secret)/" .env
+ 19    sed -i "s/^AQUAZONE_ADMIN_PASSWORD=CHANGE_ME$/AQUAZONE_ADMIN_PASSWORD=$(secret)/" .env
+ 20    chmod 600 .env
+ 21    echo "created .env with random passwords (administrator password: see AQUAZONE_ADMIN_PASSWORD)"
+ 22  fi
+ 23  if grep -q "=CHANGE_ME$" .env; then
+ 24    echo ".env still contains CHANGE_ME: set the passwords" >&2
+ 25    exit 1
+ 26  fi
+ 27  
+ 28  echo "== build"
+ 29  docker compose build api
+ 30  echo "== start"
+ 31  docker compose up -d --remove-orphans mongo api nginx
+ 32  
+ 33  echo "== wait for the services"
+ 34  for _ in $(seq 1 40); do
+ 35    unhealthy=$(docker compose ps --format '{{.Service}} {{.Health}}' mongo api nginx | grep -vc " healthy$" || true)
+ 36    [[ "$unhealthy" == "0" ]] && break
+ 37    sleep 3
+ 38  done
+ 39  docker compose ps
+ 40  if [[ "$unhealthy" != "0" ]]; then
+ 41    echo "services are not healthy, see: docker compose logs api nginx" >&2
+ 42    exit 1
+ 43  fi
+ 44  docker compose logs api 2>/dev/null | grep "provision:" | tail -2 || true
+ 45  
+ 46  ./scripts/check.sh
+Б.5 Сценарій перевірки
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab5/arkpz-pzpi-24-5-yavorska-karina-lab5/scripts/check.sh#L1-L69
+  1  #!/usr/bin/env bash
+  2  # Checks of the deployed system. Exit code 1 if any check fails.
+  3  set -uo pipefail
+  4  cd "$(dirname "$0")/.."
+  5  set -a; source .env; set +a
+  6  
+  7  HOST=${AQUAZONE_PUBLIC_HOST:-localhost}
+  8  HTTPS=${HTTPS_PORT:-8443}
+  9  HTTP=${HTTP_PORT:-8080}
+ 10  BASE="https://$HOST:$HTTPS/api/v1"
+ 11  CA=$(mktemp)
+ 12  trap 'rm -f "$CA"' EXIT
+ 13  failed=0
+ 14  
+ 15  ok()   { printf '  OK    %s\n' "$1"; }
+ 16  fail() { printf '  FAIL  %s\n' "$1"; failed=1; }
+ 17  check() { local name=$1; shift; if "$@" >/dev/null 2>&1; then ok "$name"; else fail "$name"; fi; }
+ 18  # Requests are verified against the active certificate and sent to this machine.
+ 19  api() { curl -sS --cacert "$CA" --resolve "$HOST:$HTTPS:127.0.0.1" "$@"; }
+ 20  
+ 21  echo "== containers"
+ 22  for service in mongo api nginx; do
+ 23    health=$(docker compose ps --format '{{.Health}}' "$service" 2>/dev/null)
+ 24    [[ "$health" == "healthy" ]] && ok "$service healthy" || fail "$service: ${health:-not running}"
+ 25  done
+ 26  published=$(docker inspect "$(docker compose ps -q mongo)" --format '{{json .NetworkSettings.Ports}}')
+ 27  [[ "$published" == '{"27017/tcp":null}' ]] && ok "MongoDB port is not published" || fail "MongoDB published: $published"
+ 28  
+ 29  echo "== TLS"
+ 30  docker compose exec -T nginx cat /data/certs/server.crt > "$CA" 2>/dev/null
+ 31  subject=$(openssl x509 -in "$CA" -noout -subject -enddate 2>/dev/null | tr '\n' ' ')
+ 32  [[ -n "$subject" ]] && ok "certificate: $subject" || fail "no active certificate"
+ 33  check "HTTPS with certificate verification" api -f "$BASE/health"
+ 34  check "TLS 1.1 is refused" bash -c "! openssl s_client -connect 127.0.0.1:$HTTPS -tls1_1 </dev/null"
+ 35  check "TLS 1.3 is accepted" bash -c "openssl s_client -connect 127.0.0.1:$HTTPS -tls1_3 </dev/null | grep -q TLSv1.3"
+ 36  code=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$HTTP/api/v1/health")
+ 37  [[ "$code" == 301\ https://* ]] && ok "HTTP redirects to HTTPS ($code)" || fail "HTTP redirect: $code"
+ 38  headers=$(api -sI "$BASE/health")
+ 39  for header in strict-transport-security x-content-type-options x-frame-options; do
+ 40    grep -qi "^$header:" <<<"$headers" && ok "header $header" || fail "header $header missing"
+ 41  done
+ 42  server=$(grep -i "^server:" <<<"$headers" | tr -d '\r')
+ 43  [[ "$server" =~ [0-9] ]] && fail "Nginx version disclosed: $server" || ok "Nginx version hidden (${server:-no Server header})"
+ 44  
+ 45  echo "== application"
+ 46  health=$(api "$BASE/health")
+ 47  [[ "$health" == *'"database":"ok"'* ]] && ok "health: $health" || fail "health: $health"
+ 48  token=$(api -X POST "$BASE/auth/login" -H 'Content-Type: application/json' \
+ 49    -d "{\"username\":\"$AQUAZONE_ADMIN_USER\",\"password\":\"$AQUAZONE_ADMIN_PASSWORD\"}" |
+ 50    python3 -c 'import json,sys; print(json.load(sys.stdin).get("accessToken",""))' 2>/dev/null)
+ 51  if [[ -n "$token" ]]; then
+ 52    ok "administrator login"
+ 53    info=$(api -f "$BASE/admin/system" -H "Authorization: Bearer $token")
+ 54    [[ -n "$info" ]] && ok "system: ${info:0:160}" || fail "GET /admin/system"
+ 55    check "business settings" api -f "$BASE/admin/settings" -H "Authorization: Bearer $token"
+ 56    check "certificate list" api -f "$BASE/admin/certificates" -H "Authorization: Bearer $token"
+ 57    api -s -X POST "$BASE/auth/logout" -H "Authorization: Bearer $token" >/dev/null
+ 58  else
+ 59    fail "administrator login (after demo-data.sh the administrator is admin/admin12345)"
+ 60  fi
+ 61  code=$(api -s -o /dev/null -w '%{http_code}' "$BASE/admin/system")
+ 62  [[ "$code" == "401" ]] && ok "admin API without a token: 401" || fail "admin API without a token: $code"
+ 63  code=$(api -s -o /dev/null -w '%{http_code}' -X POST "$BASE/device/telemetry" \
+ 64    -H 'Content-Type: application/json' -d '{"packetId":"check","readings":[]}')
+ 65  [[ "$code" == "401" ]] && ok "device API without a device token: 401" || fail "device API without a device token: $code"
+ 66  
+ 67  echo
+ 68  [[ $failed == 0 ]] && echo "all checks passed" || echo "some checks failed"
+ 69  exit $failed
+Б.6 Сценарій резервного копіювання
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab5/arkpz-pzpi-24-5-yavorska-karina-lab5/scripts/backup.sh#L1-L30
+  1  #!/usr/bin/env bash
+  2  # Full backup: MongoDB dump (mongodump, gzip archive) and the data volume (certificates,
+  3  # backups made from the API). Keeps the last BACKUP_KEEP copies.
+  4  # Daily at 03:30 (crontab -e):  30 3 * * * /path/to/Lab5/scripts/backup.sh >> /var/log/aquazone-backup.log 2>&1
+  5  set -euo pipefail
+  6  cd "$(dirname "$0")/.."
+  7  set -a; source .env; set +a
+  8  
+  9  mkdir -p backups
+ 10  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+ 11  db_file="backups/aquazone-db-$stamp.archive.gz"
+ 12  data_file="backups/aquazone-data-$stamp.tar.gz"
+ 13  
+ 14  docker compose exec -T mongo sh -c 'mongodump --quiet \
+ 15    --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" \
+ 16    --authenticationDatabase admin --db "$1" --archive --gzip' _ "${AQUAZONE_DB_NAME:-aquazone}" > "$db_file"
+ 17  docker compose exec -T api tar czf - -C /data . > "$data_file"
+ 18  
+ 19  # A dump that cannot be read back is not a backup.
+ 20  docker compose exec -T mongo sh -c 'mongorestore --dryRun --quiet \
+ 21    --username "$MONGO_INITDB_ROOT_USERNAME" --password "$MONGO_INITDB_ROOT_PASSWORD" \
+ 22    --authenticationDatabase admin --archive --gzip' < "$db_file"
+ 23  tar tzf "$data_file" >/dev/null
+ 24  chmod 600 "$db_file" "$data_file"
+ 25  
+ 26  keep=${BACKUP_KEEP:-14}
+ 27  for kind in db data; do
+ 28    ls -1t backups/aquazone-$kind-*.gz 2>/dev/null | tail -n +"$((keep + 1))" | xargs -r rm -f
+ 29  done
+ 30  echo "$(date -u +%FT%TZ) backup ok: $db_file ($(du -h "$db_file" | cut -f1)), $data_file"
+Б.7 Результат перевірки розгорнутої системи
+  1  $ ./scripts/check.sh
+  2  == containers
+  3    OK    mongo healthy
+  4    OK    api healthy
+  5    OK    nginx healthy
+  6    OK    MongoDB port is not published
+  7  == TLS
+  8    OK    certificate: subject=CN = localhost, O = AquaZone notAfter=Dec 25 16:15:01 2027 GMT 
+  9    OK    HTTPS with certificate verification
+ 10    OK    TLS 1.1 is refused
+ 11    OK    TLS 1.3 is accepted
+ 12    OK    HTTP redirects to HTTPS (301 https://127.0.0.1:8443/api/v1/health)
+ 13    OK    header strict-transport-security
+ 14    OK    header x-content-type-options
+ 15    OK    header x-frame-options
+ 16    OK    Nginx version hidden (server: nginx)
+ 17  == application
+ 18    OK    health: {"status":"ok","database":"ok","time":"2026-12-25T16:15:40.472589Z"}
+ 19    OK    administrator login
+ 20    OK    system: {"version":"1.1.0","serverTime":"2026-12-25T16:15:40.637898Z","mongoVersion":"8.0.38","dataSizeBytes":703,"storageSizeBytes":53248,"collections":[{"name":"alert
+ 21    OK    business settings
+ 22    OK    certificate list
+ 23    OK    admin API without a token: 401
+ 24    OK    device API without a device token: 401
+ 25  
+ 26  all checks passed

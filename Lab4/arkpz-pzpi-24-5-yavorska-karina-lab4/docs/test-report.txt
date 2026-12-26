@@ -1,0 +1,29 @@
+$ make test
+./build/core_tests
+PASS moisture_calibration_is_linear_and_clamped
+PASS tank_level_from_distance
+PASS median_ignores_spike_and_nan
+PASS ema_follows_formula
+PASS flow_meter_volume_and_rate
+PASS water_need_and_local_plan
+PASS controller_refuses_low_or_unknown_level
+PASS controller_finishes_by_volume
+PASS controller_time_limit_uses_margin
+PASS controller_stops_on_low_level_no_flow_and_request
+PASS buffer_keeps_order_and_drops_oldest
+PASS json_round_trip_and_errors
+PASS iso_time_both_ways
+PASS telemetry_packet_uses_sensor_codes
+PASS poll_answer_is_parsed
+PASS ack_json_contains_volume_only_at_the_end
+PASS config_values_are_validated
+PASS config_round_trip_masks_secrets_in_output
+PASS node_reports_telemetry_and_syncs_clock
+PASS node_resends_same_packet_after_network_failure
+PASS node_executes_server_command_and_acknowledges
+PASS node_stops_on_server_request
+PASS node_stops_on_local_button
+PASS node_waters_locally_when_offline
+PASS console_commands
+
+25 tests, 0 failed

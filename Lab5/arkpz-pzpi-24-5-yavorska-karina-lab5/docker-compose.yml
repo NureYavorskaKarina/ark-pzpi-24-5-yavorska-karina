@@ -1,0 +1,115 @@
+# AquaZone production stack: MongoDB, API (Lab3), Nginx with TLS, IoT node simulator (Lab4).
+#   ./scripts/deploy.sh          first start and updates
+#   ./scripts/check.sh           checks of the running system
+#   ./scripts/demo-data.sh       demo data and the simulated IoT node (profile "demo")
+name: aquazone
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  mongo:
+    image: mongo:8.0
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:?set in .env}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set in .env}
+    volumes:
+      - mongo-data:/data/db
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    logging: *logging
+
+  api:
+    build: ../../Lab3/arkpz-pzpi-24-5-yavorska-karina-lab3
+    image: aquazone-api:1.1.0
+    restart: unless-stopped
+    environment:
+      AQUAZONE_MONGO_URI: mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/?authSource=admin
+      AQUAZONE_DB_NAME: ${AQUAZONE_DB_NAME:-aquazone}
+      AQUAZONE_DATA_DIR: /data
+      AQUAZONE_SCHEDULER: "1"
+      AQUAZONE_LLM_API_KEY: ${AQUAZONE_LLM_API_KEY:-}
+      AQUAZONE_ADMIN_USER: ${AQUAZONE_ADMIN_USER:-}
+      AQUAZONE_ADMIN_PASSWORD: ${AQUAZONE_ADMIN_PASSWORD:-}
+      AQUAZONE_PUBLIC_HOST: ${AQUAZONE_PUBLIC_HOST:-localhost}
+      TZ: UTC
+    # One worker: the scheduler loop runs inside the process and must not run twice.
+    command: >
+      sh -c "python -m scripts.init_db && python -m provision &&
+             exec uvicorn app.main:app --host 0.0.0.0 --port 8000
+             --proxy-headers --forwarded-allow-ips='*' --workers 1"
+    volumes:
+      - app-data:/data
+      - ./provision/provision.py:/srv/provision.py:ro
+    networks: [backend, frontend]
+    depends_on:
+      mongo:
+        condition: service_healthy
+    logging: *logging
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    environment:
+      HTTPS_PORT: ${HTTPS_PORT:-8443}
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+      - "${HTTPS_PORT:-8443}:443"
+    volumes:
+      - ./nginx/aquazone.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ./nginx/40-reload-on-new-certificate.sh:/docker-entrypoint.d/40-reload-on-new-certificate.sh:ro
+      - app-data:/data:ro
+    networks: [frontend]
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--no-check-certificate", "-O", "/dev/null", "https://127.0.0.1/api/v1/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    logging: *logging
+
+  simulator:
+    profiles: [demo]
+    build:
+      context: ../../Lab4/arkpz-pzpi-24-5-yavorska-karina-lab4/firmware
+      dockerfile: ../../../Lab5/arkpz-pzpi-24-5-yavorska-karina-lab5/simulator/Dockerfile
+      additional_contexts:
+        deploy: ./simulator
+    image: aquazone-node-sim:1.0.0
+    restart: unless-stopped
+    # The console of the node: docker attach aquazone-simulator-1 (detach: Ctrl+P, Ctrl+Q).
+    stdin_open: true
+    tty: true
+    environment:
+      SERVER_URL: http://api:8000
+      DEVICE_TOKEN: ${SIM_DEVICE_TOKEN:-}
+      SIM_SPEED: ${SIM_SPEED:-1}
+    volumes:
+      - sim-data:/var/lib/aquazone
+    networks: [frontend]
+    depends_on:
+      api:
+        condition: service_healthy
+    logging: *logging
+
+networks:
+  # MongoDB is reachable only from the API: the network has no route outside.
+  backend:
+    internal: true
+  frontend:
+
+volumes:
+  mongo-data:
+  app-data:
+  sim-data:

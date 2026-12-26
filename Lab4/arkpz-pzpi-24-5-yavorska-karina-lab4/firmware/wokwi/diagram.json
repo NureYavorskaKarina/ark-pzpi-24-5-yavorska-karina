@@ -1,0 +1,302 @@
+{
+  "version": 1,
+  "author": "Яворська Каріна",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "wokwi-esp32-devkit-v1",
+      "id": "esp",
+      "top": 0,
+      "left": 0,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "moist1",
+      "top": -260,
+      "left": -260,
+      "attrs": {
+        "value": "2100"
+      }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "moist2",
+      "top": -180,
+      "left": -260,
+      "attrs": {
+        "value": "2100"
+      }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "moist3",
+      "top": -100,
+      "left": -260,
+      "attrs": {
+        "value": "2100"
+      }
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "moist4",
+      "top": -20,
+      "left": -260,
+      "attrs": {
+        "value": "2100"
+      }
+    },
+    {
+      "type": "wokwi-hc-sr04",
+      "id": "tank",
+      "top": -150,
+      "left": 200,
+      "attrs": {
+        "distance": "30"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "stop",
+      "top": 150,
+      "left": -200,
+      "attrs": {
+        "color": "red",
+        "label": "STOP"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "valve1",
+      "top": 40,
+      "left": 250,
+      "attrs": {
+        "color": "green",
+        "label": "valve1"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "valve2",
+      "top": 90,
+      "left": 250,
+      "attrs": {
+        "color": "green",
+        "label": "valve2"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "valve3",
+      "top": 140,
+      "left": 250,
+      "attrs": {
+        "color": "green",
+        "label": "valve3"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "valve4",
+      "top": 190,
+      "left": 250,
+      "attrs": {
+        "color": "green",
+        "label": "valve4"
+      }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "pump",
+      "top": 240,
+      "left": 250,
+      "attrs": {
+        "color": "blue",
+        "label": "pump"
+      }
+    }
+  ],
+  "connections": [
+    [
+      "esp:TX0",
+      "$serialMonitor:RX",
+      "",
+      []
+    ],
+    [
+      "esp:RX0",
+      "$serialMonitor:TX",
+      "",
+      []
+    ],
+    [
+      "moist1:SIG",
+      "esp:VP",
+      "green",
+      []
+    ],
+    [
+      "moist1:VCC",
+      "esp:3V3",
+      "red",
+      []
+    ],
+    [
+      "moist1:GND",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "moist2:SIG",
+      "esp:VN",
+      "green",
+      []
+    ],
+    [
+      "moist2:VCC",
+      "esp:3V3",
+      "red",
+      []
+    ],
+    [
+      "moist2:GND",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "moist3:SIG",
+      "esp:D34",
+      "green",
+      []
+    ],
+    [
+      "moist3:VCC",
+      "esp:3V3",
+      "red",
+      []
+    ],
+    [
+      "moist3:GND",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "moist4:SIG",
+      "esp:D35",
+      "green",
+      []
+    ],
+    [
+      "moist4:VCC",
+      "esp:3V3",
+      "red",
+      []
+    ],
+    [
+      "moist4:GND",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "tank:TRIG",
+      "esp:D5",
+      "blue",
+      []
+    ],
+    [
+      "tank:ECHO",
+      "esp:D4",
+      "purple",
+      []
+    ],
+    [
+      "tank:VCC",
+      "esp:VIN",
+      "red",
+      []
+    ],
+    [
+      "tank:GND",
+      "esp:GND.2",
+      "black",
+      []
+    ],
+    [
+      "stop:1.l",
+      "esp:D13",
+      "orange",
+      []
+    ],
+    [
+      "stop:2.l",
+      "esp:GND.1",
+      "black",
+      []
+    ],
+    [
+      "valve1:A",
+      "esp:RX2",
+      "green",
+      []
+    ],
+    [
+      "valve1:C",
+      "esp:GND.2",
+      "black",
+      []
+    ],
+    [
+      "valve2:A",
+      "esp:TX2",
+      "green",
+      []
+    ],
+    [
+      "valve2:C",
+      "esp:GND.2",
+      "black",
+      []
+    ],
+    [
+      "valve3:A",
+      "esp:D18",
+      "green",
+      []
+    ],
+    [
+      "valve3:C",
+      "esp:GND.2",
+      "black",
+      []
+    ],
+    [
+      "valve4:A",
+      "esp:D19",
+      "green",
+      []
+    ],
+    [
+      "valve4:C",
+      "esp:GND.2",
+      "black",
+      []
+    ],
+    [
+      "pump:A",
+      "esp:D23",
+      "blue",
+      []
+    ],
+    [
+      "pump:C",
+      "esp:GND.2",
+      "black",
+      []
+    ]
+  ],
+  "dependencies": {}
+}

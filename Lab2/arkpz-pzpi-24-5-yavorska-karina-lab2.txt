@@ -1,0 +1,712 @@
+Харківський національний університет радіоелектроніки
+Факультет комп’ютерних наук
+Катедра програмної інженерії
+ЗВІТ
+до лабораторної роботи № 2
+з дисципліни «Аналіз та рефакторинґ коду»
+на тему: «Розробка бази даних для серверної частини програмної системи та прикладного програмного інтерфейсу (API)»
+Виконала
+ст. гр. ПЗПІ-24-5
+Яворська Каріна
+Перевірив
+асистент катедри ПІ
+Дашенков Дмитро Сергійович
+Харків 2026
+
+1 ІСТОРІЯ ЗМІН
+Зміни, внесені до звіту під час виконання лабораторної роботи, наведено в таблиці 1.1.
+Таблиця 1.1 – Історія змін звіту
+№ | Дата | Версія звіту | Опис змін та виправлень
+1 | 08.12.2026 | 0.1 | Створено розділи «Завдання» та «Опис виконаної роботи»
+2 | 08.12.2026 | 0.2 | Додано специфікацію API, висновки та додатки А і Б
+2 ЗАВДАННЯ
+Метою роботи є розроблення бази даних серверної частини програмної системи для контролю системи зрошення AquaZone та прикладного програмного інтерфейсу, через який із сервером взаємодіють користувачі та IoT-пристрої. Для цього потрібно було розробити будову програмної системи, створити UML-діаграму прецедентів серверної частини, ER-діаграму та діаграму структури бази даних, реалізувати базу даних і функції роботи з нею, розробити REST API та його специфікацію, перевірити роботу серверної частини, і завантажити код у репозиторій GitHub.
+3 ОПИС ВИКОНАНОЇ РОБОТИ
+3.1 Будова програмної системи
+Програмна система складається із серверної частини, IoT-клієнта на мікроконтролері ESP32, вебклієнта та мобільного застосунку для техніка. У цій роботі реалізовано серверну частину: вона зберігає дані в СКБД MongoDB і надає REST API у форматі JSON. Серверну частину написано мовою Python 3.12 з фреймворком FastAPI, доступ до бази даних виконує офіційний драйвер pymongo, а перевірку вхідних даних бібліотека Pydantic.
+Код поділено на шари, кожен з яких відповідає за одну задачу. Шар api містить HTTP-ендпоїнти і лише перетворює запит на виклик сервісу. Шар services містить бізнес-правила: перевірку команд поливу, життєвий цикл команди, обмін даними з пристроєм і звіти. Шар repositories є єдиним місцем, де будуються запити до MongoDB. Шар schemas описує моделі запитів і відповідей, з яких FastAPI автоматично формує специфікацію OpenAPI. Шар core містить налаштування, локалізацію повідомлень, класи помилок і функції безпеки, а шар db створює колекції, правила валідації та індекси. Такий поділ дозволяє змінювати запити до бази даних, не торкаючись бізнес-правил, і перевіряти правила окремо від HTTP.
+Налаштування сервера, зокрема рядок підключення до MongoDB, мінімальний рівень води в баку й допустимий вік даних рівня, читаються зі змінних середовища. Для розгортання підготовлено Dockerfile і файл docker-compose.yml, який запускає MongoDB і сервер в окремих контейнерах.
+3.2 Діаграма прецедентів серверної частини
+Діаграму прецедентів серверної частини наведено на рисунку А.1. Акторами є спостерігач, технік, оператор, адміністратор та IoT-пристрій. Ролі користувачів утворюють ієрархію: кожна наступна роль має всі можливості попередньої. Спостерігач переглядає зони, графіки, журнал поливів і звіти; технік додатково обслуговує датчики й переглядає пристрої; оператор керує зонами, графіками й командами поливу; адміністратор керує користувачами та реєструє пристрої. Прецедент створення команди поливу завжди включає перевірку правил безпеки, а IoT-пристрій надсилає телеметрію, отримує команди й підтверджує їх виконання.
+3.3 ER-модель даних
+ER-діаграму наведено на рисунку А.2. Центральною сутністю є зона зрошення: вона має діапазон вологості, ліміти об’єму й тривалості одного поливу та номінальну витрату клапана. Зона містить датчики і прив’язана до каналу клапана пристрою. Графік поливу належить зоні й може породжувати команди поливу. Команда поливу фіксує план і факт та має журнал виконання. Пристрій надсилає пакети телеметрії, кожен з яких містить вимірювання вологості, витрати або рівня води.
+3.4 Структура бази даних
+Структуру бази даних наведено на рисунку А.3. Для системи обрано документну СКБД MongoDB, оскільки дані зони разом із датчиками й журнал команди природно зберігаються як вкладені документи, а телеметрія надходить великим потоком і добре лягає в колекцію часових рядів. Датчики зберігаються вкладеним масивом у документі зони, бо їх небагато і їх завжди читають разом із зоною. Журнал виконання зберігається масивом log у документі команди, тому вся історія поливу читається одним запитом. Зв’язки між колекціями реалізовано посиланнями ObjectId: zoneId, deviceId, createdBy.
+База даних має вісім колекцій. Колекція users зберігає облікові записи з хешем пароля, роллю та налаштуваннями мови, одиниць вимірювання й часового поясу. Колекція sessions зберігає хеші токенів доступу; TTL-індекс за полем expiresAt автоматично видаляє прострочені сесії. Колекція devices містить пристрої з хешем токена пристрою. Колекції zones, schedules і waterings зберігають зони, графіки та команди поливу. Колекція readings є колекцією часових рядів MongoDB з полем часу time і метаполем meta, у якому записано пристрій, зону, код і тип датчика. Колекція telemetry_packets зберігає ідентифікатори прийнятих пакетів протягом семи днів і потрібна для захисту від повторного запису.
+Кожна звичайна колекція має валідатор $jsonSchema, який перевіряє обов’язкові поля, типи, допустимі значення й діапазони, тому некоректний документ не потрапить у базу навіть в обхід API. Унікальні індекси забезпечують неповторність логіна, серійного номера пристрою, назви зони, коду датчика та пари з пристрою і каналу клапана. Складені індекси за зоною й часом створення та за пристроєм і станом прискорюють перевірку конфліктів команд. Функцію створення колекцій та індексів наведено в лістингу Б.1; вона ідемпотентна, тобто повторний запуск лише оновлює валідатори й додає відсутні індекси.
+3.5 Функції роботи з базою даних
+Роботу з базою даних виконують репозиторії. Базовий клас BaseRepository (лістинг Б.2) реалізує спільні операції: пошук за ідентифікатором, пошук за умовою з сортуванням і посторінковим виведенням, перевірку існування, вставлення, часткове оновлення та видалення. Якщо документ не знайдено, репозиторій створює виняток NotFoundError, який сервер перетворює на відповідь зі статусом 404. Класи окремих колекцій додають специфічні запити, наприклад пошук сесії за хешем токена або останнього вимірювання рівня води.
+Найважливішою операцією є зміна стану команди поливу (лістинг Б.3). Умова на поточний стан входить у фільтр оновлення find_one_and_update, тому зміна стану та запис у журнал виконуються одним атомарним оновленням документа. Якщо два запити одночасно намагаються змінити ту саму команду, лише один із них знайде документ у потрібному стані. Це замінює транзакції там, де зміна стосується одного документа.
+3.6 Бізнес-правила та життєвий цикл команди
+Правила допуску команди поливу реалізовано чистою функцією check_command (лістинг Б.4). Вона отримує всі потрібні факти у вигляді об’єкта CommandContext і не звертається ні до бази даних, ні до годинника, тому її легко перевірити модульними тестами. Команда відхиляється, якщо зона неактивна, до зони не прив’язано пристрій, план перевищує ліміт об’єму або тривалості, у зоні вже є незавершена команда, насос пристрою зайнятий поливом іншої зони, немає даних про рівень води, ці дані старші за 60 хвилин або рівень нижчий за 20 %. Відхилена команда не видаляється, а зберігається зі станом rejected, кодом і текстом причини, тому журнал показує й заборонені спроби.
+Життєвий цикл команди має такі стани: pending (створена й допущена), sent (передана пристрою), running (полив почався), done (завершена з фактичним об’ємом), stopped (зупинена), rejected (відхилена правилами) і cancelled (скасована до передачі пристрою). Створення команди й переходи між станами наведено в лістингу Б.5. Аварійна зупинка працює через прапорець stopRequested: оператор просить зупинити полив, пристрій отримує цей запит під час наступного опитування і підтверджує зупинку з фактично витраченим об’ємом.
+3.7 Взаємодія серверної частини з клієнтами
+Користувач входить через POST /api/v1/auth/login і отримує випадковий токен, який передає в заголовку Authorization: Bearer. У базі даних зберігається лише хеш SHA-256 токена, а пароль зберігається як хеш scrypt із сіллю. Для невідомого логіна сервер також обчислює хеш, щоб час відповіді не розкривав, чи існує користувач. Перевірку токена та ролі виконують залежності FastAPI (лістинг Б.7): функція require_roles створює перевірку для заданого переліку ролей.
+IoT-пристрій автентифікується заголовком X-Device-Token, токен видає адміністратор під час реєстрації пристрою і може замінити його. Пристрій надсилає вимірювання пакетами з ідентифікатором packetId: якщо відповідь сервера загубилась і пристрій повторив пакет, сервер упізнає його за унікальним індексом і не записує дані вдруге. Пристрій періодично опитує сервер, отримує найстарішу допущену команду та список команд, які треба зупинити, і повідомляє про початок, завершення, зупинку чи збій поливу. Обмін даними з пристроєм наведено в лістингах Б.6 і Б.8.
+Усі помилки повертаються в однаковому форматі з полями code і message (лістинг Б.9). Код помилки є стабільним, а текст обирається за заголовком Accept-Language українською або англійською мовою. Порушення унікального індексу перетворюється на статус 409, порушення схеми колекції на статус 422, недоступність бази даних на статус 503. Час у базі даних зберігається в UTC, об’єм у літрах, площа у квадратних метрах, а мова, одиниці й часовий пояс користувача зберігаються в його профілі для клієнтів.
+3.8 Специфікація API
+Специфікація API формується автоматично у форматі OpenAPI 3 і доступна за адресою /api/v1/openapi.json, а інтерактивна документація Swagger UI за адресою /docs. Перелік операцій API наведено в таблиці 3.1. Усі шляхи мають префікс /api/v1.
+Таблиця 3.1 – Операції REST API
+Метод | Шлях | Доступ | Призначення
+POST | /auth/register | усі | Реєстрація з роллю спостерігача
+POST | /auth/login | усі | Вхід, отримання токена
+POST | /auth/logout | користувач | Вихід, анулювання токена
+GET, PATCH | /auth/me | користувач | Власний профіль, мова, одиниці, часовий пояс
+GET, POST | /users | адміністратор | Перелік і створення користувачів
+GET, PATCH, DELETE | /users/{id} | адміністратор | Перегляд, зміна, видалення користувача
+GET | /zones | користувач | Перелік зон із фільтрами
+POST | /zones | оператор | Створення зони
+GET, PATCH, DELETE | /zones/{id} | користувач, оператор | Перегляд, зміна, видалення зони
+PUT | /zones/{id}/device | оператор | Прив’язка зони до каналу пристрою
+POST | /zones/{id}/sensors | технік | Додавання датчика
+DELETE | /zones/{id}/sensors/{code} | технік | Видалення датчика
+GET, POST | /schedules | користувач, оператор | Перелік і створення графіків
+GET, PATCH, DELETE | /schedules/{id} | користувач, оператор | Перегляд, зміна, видалення графіка
+GET, POST | /waterings | користувач, оператор | Журнал поливів, ручний запуск
+GET | /waterings/{id} | користувач | Команда з журналом виконання
+POST | /waterings/{id}/cancel | оператор | Скасування до передачі пристрою
+POST | /waterings/{id}/stop | оператор | Запит аварійної зупинки
+GET | /devices, /devices/{id} | технік | Перегляд пристроїв
+POST | /devices | адміністратор | Реєстрація пристрою, видача токена
+POST | /devices/{id}/token | адміністратор | Заміна токена пристрою
+PATCH, DELETE | /devices/{id} | адміністратор | Зміна стану, видалення пристрою
+GET | /readings | користувач | Телеметрія з фільтрами
+GET | /reports/plan-vs-fact | користувач | План і факт по зонах, відхилення у %
+GET | /reports/daily-water | користувач | Витрата води по зонах за добу
+GET | /reports/moisture-daily | користувач | Добові агрегати вологості
+POST | /device/telemetry | пристрій | Пакет вимірювань
+GET | /device/commands | пристрій | Команда для запуску і запити зупинки
+POST | /device/commands/{id}/ack | пристрій | Підтвердження виконання команди
+GET | /health | усі | Стан сервера і бази даних
+Приклад обміну з пристроєм: пристрій надсилає POST /api/v1/device/telemetry з тілом, що містить packetId і масив readings, де кожне вимірювання має код датчика, тип і значення. Сервер відповідає кількістю прийнятих вимірювань і ознакою duplicate. Під час опитування GET /api/v1/device/commands сервер повертає об’єкт start з ідентифікатором команди, каналом клапана, плановими літрами й хвилинами або порожнє значення, а також масив stop з ідентифікаторами команд, які треба зупинити.
+3.9 Перевірка роботи серверної частини
+Роботу серверної частини перевірено 42 автоматичними тестами pytest (лістинг Б.10). Тести запускаються на окремій базі даних aquazone_test, яка створюється заново перед кожним тестом. Модульні тести перевіряють кожне правило допуску команди окремо. Інтеграційні тести через TestClient перевіряють реєстрацію і вхід, локалізацію повідомлень, права ролей, унікальність назв і кодів, ліміти графіків, повний цикл команди від створення до підтвердження пристроєм, відхилення конфліктних команд і команд при низькому або застарілому рівні води, повторне надсилання пакета телеметрії, заміну й вимкнення токена пристрою. Стиль коду перевірено інструментом ruff без зауважень.
+Для ручної перевірки скрипт seed_demo створює демонстраційні дані: чотирьох користувачів із різними ролями, пристрій з чотирма каналами, чотири зони з датчиками, графіки, телеметрію за тиждень і журнал поливів. Ручну перевірку взаємодії сервера з базою даних і клієнтами виконано через Swagger UI.
+4 ВИСНОВКИ
+Під час виконання лабораторної роботи розроблено базу даних і REST API серверної частини програмної системи AquaZone. Створено діаграму прецедентів, ER-модель і структуру бази даних MongoDB з вісьмома колекціями, валідацією $jsonSchema, унікальними, складеними та TTL-індексами і колекцією часових рядів для телеметрії.
+Реалізовано шарову архітектуру з репозиторіями, сервісами та ендпоїнтами, 42 операції API для користувачів і IoT-пристроїв, автентифікацію токенами, розмежування прав за ролями, локалізацію повідомлень українською та англійською мовами. Безпеку поливу забезпечують детерміновані правила допуску команди, а атомарні переходи станів і захист від повторних пакетів роблять обмін із пристроєм надійним при нестабільному зв’язку. Правильність роботи підтверджено 42 автоматичними тестами.
+ДОДАТОК А
+Графічні матеріали
+Рисунок А.1 – UML-діаграма прецедентів серверної частини
+Рисунок А.2 – ER-діаграма даних
+Рисунок А.3 – Діаграма структури бази даних
+ДОДАТОК Б
+Програмний код
+Б.1 Створення колекцій, валідаторів та індексів
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/db/schema.py#L171-L251
+171  def _collections() -> dict[str, tuple[dict | None, list[IndexModel]]]:
+172      """Validator and indexes of every regular collection."""
+173      packet_ttl = get_settings().packet_ttl_days * 24 * 3600
+174      return {
+175          "users": (USERS, [IndexModel("username", unique=True)]),
+176          "sessions": (
+177              SESSIONS,
+178              [
+179                  IndexModel("tokenHash", unique=True),
+180                  # MongoDB removes a session automatically when it expires.
+181                  IndexModel("expiresAt", expireAfterSeconds=0),
+182              ],
+183          ),
+184          "devices": (
+185              DEVICES,
+186              [
+187                  IndexModel("serial", unique=True),
+188                  IndexModel("tokenHash", unique=True),
+189              ],
+190          ),
+191          "zones": (
+192              ZONES,
+193              [
+194                  IndexModel("name", unique=True),
+195                  IndexModel(
+196                      "sensors.code",
+197                      unique=True,
+198                      partialFilterExpression={"sensors.code": {"$exists": True}},
+199                  ),
+200                  IndexModel(
+201                      [("deviceId", ASCENDING), ("valveChannel", ASCENDING)],
+202                      unique=True,
+203                      partialFilterExpression={"deviceId": {"$type": "objectId"}},
+204                  ),
+205              ],
+206          ),
+207          "schedules": (SCHEDULES, [IndexModel([("zoneId", ASCENDING), ("active", ASCENDING)])]),
+208          "waterings": (
+209              WATERINGS,
+210              [
+211                  IndexModel([("zoneId", ASCENDING), ("createdAt", DESCENDING)]),
+212                  IndexModel([("deviceId", ASCENDING), ("status", ASCENDING)]),
+213                  IndexModel("status"),
+214              ],
+215          ),
+216          "telemetry_packets": (
+217              TELEMETRY_PACKETS,
+218              [
+219                  IndexModel([("deviceId", ASCENDING), ("packetId", ASCENDING)], unique=True),
+220                  IndexModel("receivedAt", expireAfterSeconds=packet_ttl),
+221              ],
+222          ),
+223      }
+224  
+225  
+226  def _ensure_readings(db: Database) -> None:
+227      """Time-series collection for telemetry; ``meta`` identifies the sensor."""
+228      if "readings" not in db.list_collection_names():
+229          db.create_collection(
+230              "readings",
+231              timeseries={"timeField": "time", "metaField": "meta", "granularity": "minutes"},
+232          )
+233      db.readings.create_index(
+234          [("meta.zoneId", ASCENDING), ("meta.type", ASCENDING), ("time", DESCENDING)]
+235      )
+236      db.readings.create_index(
+237          [("meta.deviceId", ASCENDING), ("meta.type", ASCENDING), ("time", DESCENDING)]
+238      )
+239  
+240  
+241  def init_database(db: Database) -> list[str]:
+242      """Create collections, apply validators and indexes; return collection names."""
+243      for name, (validator, indexes) in _collections().items():
+244          schema = {"$jsonSchema": validator}
+245          try:
+246              db.create_collection(name, validator=schema)
+247          except CollectionInvalid:
+248              db.command("collMod", name, validator=schema)
+249          db[name].create_indexes(indexes)
+250      _ensure_readings(db)
+251      return sorted(db.list_collection_names())
+Б.2 Базовий репозиторій
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/repositories/base.py#L1-L79
+  1  """Generic repository: CRUD operations over one MongoDB collection."""
+  2  
+  3  from typing import Any
+  4  
+  5  from bson import ObjectId
+  6  from pymongo import ReturnDocument
+  7  from pymongo.collection import Collection
+  8  from pymongo.database import Database
+  9  
+ 10  from app.core.errors import NotFoundError
+ 11  
+ 12  Document = dict[str, Any]
+ 13  Sort = list[tuple[str, int]]
+ 14  
+ 15  
+ 16  class BaseRepository:
+ 17      """Shared operations; subclasses set ``collection_name`` and ``entity_name``."""
+ 18  
+ 19      collection_name: str
+ 20      entity_name: str
+ 21  
+ 22      def __init__(self, db: Database) -> None:
+ 23          self.db = db
+ 24          self.collection: Collection = db[self.collection_name]
+ 25  
+ 26      def get(self, entity_id: ObjectId) -> Document | None:
+ 27          """Return a document by ``_id`` or ``None``."""
+ 28          return self.collection.find_one({"_id": entity_id})
+ 29  
+ 30      def get_or_raise(self, entity_id: ObjectId) -> Document:
+ 31          """Return a document by ``_id`` or raise 404."""
+ 32          document = self.get(entity_id)
+ 33          if document is None:
+ 34              raise NotFoundError(self.entity_name)
+ 35          return document
+ 36  
+ 37      def find(
+ 38          self,
+ 39          query: Document | None = None,
+ 40          sort: Sort | None = None,
+ 41          limit: int = 0,
+ 42          skip: int = 0,
+ 43          projection: Document | None = None,
+ 44      ) -> list[Document]:
+ 45          """Return documents matching ``query`` with ordering and paging."""
+ 46          cursor = self.collection.find(query or {}, projection, skip=skip, limit=limit)
+ 47          if sort:
+ 48              cursor = cursor.sort(sort)
+ 49          return list(cursor)
+ 50  
+ 51      def count(self, query: Document | None = None) -> int:
+ 52          return self.collection.count_documents(query or {})
+ 53  
+ 54      def exists(self, query: Document) -> bool:
+ 55          """Cheap existence check that stops at the first match."""
+ 56          return self.collection.count_documents(query, limit=1) > 0
+ 57  
+ 58      def insert(self, document: Document) -> Document:
+ 59          """Insert a document and return it with the generated ``_id``."""
+ 60          document["_id"] = self.collection.insert_one(document).inserted_id
+ 61          return document
+ 62  
+ 63      def update(self, entity_id: ObjectId, changes: Document) -> Document:
+ 64          """Apply ``$set`` with ``changes`` and return the updated document."""
+ 65          return self.update_raw({"_id": entity_id}, {"$set": changes})
+ 66  
+ 67      def update_raw(self, query: Document, update: Document) -> Document:
+ 68          """Apply an arbitrary update to one document or raise 404."""
+ 69          document = self.collection.find_one_and_update(
+ 70              query, update, return_document=ReturnDocument.AFTER
+ 71          )
+ 72          if document is None:
+ 73              raise NotFoundError(self.entity_name)
+ 74          return document
+ 75  
+ 76      def delete(self, entity_id: ObjectId) -> None:
+ 77          """Delete a document by ``_id`` or raise 404."""
+ 78          if self.collection.delete_one({"_id": entity_id}).deleted_count == 0:
+ 79              raise NotFoundError(self.entity_name)
+Б.3 Атомарна зміна стану команди поливу
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/repositories/entities.py#L76-L111
+ 76  class WateringRepository(BaseRepository):
+ 77      collection_name = "waterings"
+ 78      entity_name = "watering"
+ 79  
+ 80      def has_active_in_zone(self, zone_id: ObjectId) -> bool:
+ 81          return self.exists({"zoneId": zone_id, "status": {"$in": list(ACTIVE_WATERING_STATUSES)}})
+ 82  
+ 83      def has_running_on_device(self, device_id: ObjectId) -> bool:
+ 84          """The pump of a device is busy while any of its commands is sent or running."""
+ 85          busy = [WateringStatus.SENT, WateringStatus.RUNNING]
+ 86          return self.exists({"deviceId": device_id, "status": {"$in": busy}})
+ 87  
+ 88      def transition(
+ 89          self,
+ 90          watering_id: ObjectId,
+ 91          allowed_from: list[WateringStatus],
+ 92          changes: Document,
+ 93          log_entry: Document,
+ 94      ) -> Document | None:
+ 95          """Atomically change the state if the current one is allowed.
+ 96  
+ 97          The status condition is part of the filter, so two concurrent requests
+ 98          cannot move the same command twice. ``None`` means the state did not match.
+ 99          """
+100          return self.collection.find_one_and_update(
+101              {"_id": watering_id, "status": {"$in": list(allowed_from)}},
+102              {"$set": changes, "$push": {"log": log_entry}},
+103              return_document=ReturnDocument.AFTER,
+104          )
+105  
+106      def next_pending_for_device(self, device_id: ObjectId) -> Document | None:
+107          """The oldest command that the device has not received yet."""
+108          return self.collection.find_one(
+109              {"deviceId": device_id, "status": WateringStatus.PENDING}, sort=[("createdAt", 1)]
+110          )
+111  
+Б.4 Правила допуску команди поливу
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/services/watering_rules.py#L40-L78
+ 40  def check_command(context: CommandContext, thresholds: SafetyThresholds) -> RuleViolation | None:
+ 41      """Return the first violated rule or ``None`` if the command is allowed.
+ 42  
+ 43      Rules are checked from the cheapest and most certain to the ones that
+ 44      depend on telemetry, so the stored reason is the most fundamental one.
+ 45      """
+ 46      if not context.zone_active:
+ 47          return RuleViolation("reject_zone_inactive", {})
+ 48      if not context.has_device:
+ 49          return RuleViolation("reject_no_device", {})
+ 50      if context.plan_liters > context.max_liters:
+ 51          return RuleViolation(
+ 52              "reject_volume_limit", {"value": context.plan_liters, "limit": context.max_liters}
+ 53          )
+ 54      if context.plan_minutes > context.max_minutes:
+ 55          return RuleViolation(
+ 56              "reject_duration_limit", {"value": context.plan_minutes, "limit": context.max_minutes}
+ 57          )
+ 58      if context.zone_busy:
+ 59          return RuleViolation("reject_zone_busy", {})
+ 60      if context.pump_busy:
+ 61          return RuleViolation("reject_pump_busy", {})
+ 62      return _check_water_level(context, thresholds)
+ 63  
+ 64  
+ 65  def _check_water_level(
+ 66      context: CommandContext, thresholds: SafetyThresholds
+ 67  ) -> RuleViolation | None:
+ 68      """Running a pump without water damages it, so missing data also blocks."""
+ 69      if context.tank_level_percent is None or context.level_age_minutes is None:
+ 70          return RuleViolation("reject_no_level", {})
+ 71      if context.level_age_minutes > thresholds.level_max_age_minutes:
+ 72          return RuleViolation("reject_level_stale", {"age": round(context.level_age_minutes)})
+ 73      if context.tank_level_percent < thresholds.min_tank_level_percent:
+ 74          return RuleViolation(
+ 75              "reject_low_level",
+ 76              {"value": context.tank_level_percent, "limit": thresholds.min_tank_level_percent},
+ 77          )
+ 78      return None
+Б.5 Створення команди та переходи станів
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/services/watering_service.py#L82-L171
+ 82      def create_manual(self, data: WateringCreate, author: Document) -> WateringOut:
+ 83          """Store the command as ``pending`` or, if a rule fails, as ``rejected``."""
+ 84          zone = self.zones.get_or_raise(parse_object_id(data.zoneId))
+ 85          violation = self._evaluate(zone, data.planLiters, data.planMinutes)
+ 86          document: Document = {
+ 87              "zoneId": zone["_id"],
+ 88              "deviceId": zone.get("deviceId"),
+ 89              "scheduleId": None,
+ 90              "type": WateringType.MANUAL,
+ 91              "createdBy": author["_id"],
+ 92              "createdAt": utc_now(),
+ 93              "planLiters": data.planLiters,
+ 94              "planMinutes": data.planMinutes,
+ 95          }
+ 96          actor = author["username"]
+ 97          if violation is None:
+ 98              document["status"] = Status.PENDING
+ 99              document["log"] = [log_entry("created", data.note, actor)]
+100          else:
+101              reason = translate(violation.code, JOURNAL_LOCALE, **violation.params)
+102              document |= {"status": Status.REJECTED, "reasonCode": violation.code, "reason": reason}
+103              document["log"] = [log_entry("rejected", reason, actor)]
+104          return WateringOut.from_document(self.waterings.insert(document))
+105  
+106      def cancel(self, watering_id: ObjectId, actor: Document) -> WateringOut:
+107          """A command can be cancelled only before the device has received it."""
+108          return self.move(
+109              watering_id,
+110              [Status.PENDING],
+111              Status.CANCELLED,
+112              {},
+113              log_entry("cancelled", None, actor["username"]),
+114          )
+115  
+116      def request_stop(self, watering_id: ObjectId, reason: str, actor: Document) -> WateringOut:
+117          """Ask the device to stop; the status changes when the device confirms."""
+118          current = self.waterings.get_or_raise(watering_id)
+119          allowed = [Status.SENT, Status.RUNNING]
+120          updated = self.waterings.transition(
+121              watering_id,
+122              allowed,
+123              {"stopRequested": True},
+124              log_entry("stop_requested", reason, actor["username"]),
+125          )
+126          if updated is None:
+127              raise ConflictError("invalid_transition", src=current["status"], dst="stop")
+128          return WateringOut.from_document(updated)
+129  
+130      def move(
+131          self,
+132          watering_id: ObjectId,
+133          allowed_from: list[Status],
+134          target: Status,
+135          changes: Document,
+136          entry: Document,
+137      ) -> WateringOut:
+138          """Change the status atomically or raise 409 if the current one does not allow it."""
+139          updated = self.waterings.transition(
+140              watering_id, allowed_from, changes | {"status": target}, entry
+141          )
+142          if updated is None:
+143              current = self.waterings.get_or_raise(watering_id)
+144              raise ConflictError("invalid_transition", src=current["status"], dst=target)
+145          return WateringOut.from_document(updated)
+146  
+147      def _evaluate(
+148          self, zone: Document, plan_liters: float, plan_minutes: int
+149      ) -> RuleViolation | None:
+150          """Collect facts for the safety rules and check them."""
+151          settings = get_settings()
+152          device_id = zone.get("deviceId")
+153          level = self.readings.latest(device_id, SensorType.LEVEL) if device_id else None
+154          context = CommandContext(
+155              zone_active=zone["active"],
+156              has_device=device_id is not None,
+157              plan_liters=plan_liters,
+158              plan_minutes=plan_minutes,
+159              max_liters=zone["limits"]["maxLiters"],
+160              max_minutes=zone["limits"]["maxMinutes"],
+161              zone_busy=self.waterings.has_active_in_zone(zone["_id"]),
+162              pump_busy=bool(device_id) and self.waterings.has_running_on_device(device_id),
+163              tank_level_percent=level["value"] if level else None,
+164              level_age_minutes=_age_minutes(level["time"]) if level else None,
+165          )
+166          thresholds = SafetyThresholds(
+167              min_tank_level_percent=settings.min_tank_level_percent,
+168              level_max_age_minutes=settings.level_max_age_minutes,
+169          )
+170          return check_command(context, thresholds)
+171  
+Б.6 Обмін даними з IoT-пристроєм
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/services/device_service.py#L93-L189
+ 93      def authenticate(self, token: str | None) -> Document:
+ 94          """Resolve the device by its token or raise 401/403."""
+ 95          device = self.devices.by_token_digest(token_digest(token)) if token else None
+ 96          if device is None:
+ 97              raise AuthError("device_token_invalid")
+ 98          if device["status"] != DeviceStatus.ACTIVE:
+ 99              raise ForbiddenError("device_disabled")
+100          self.devices.touch(device["_id"], utc_now())
+101          return device
+102  
+103      def ingest(self, device: Document, packet: TelemetryPacket) -> TelemetryResult:
+104          """Store a batch of readings once, even if the device sends it again."""
+105          limit = get_settings().telemetry_batch_limit
+106          if len(packet.readings) > limit:
+107              raise AppError("batch_too_large", status_code=413, max=limit)
+108          documents = [self._reading_document(device, reading) for reading in packet.readings]
+109          try:
+110              self.packets.insert(
+111                  {
+112                      "deviceId": device["_id"],
+113                      "packetId": packet.packetId,
+114                      "receivedAt": utc_now(),
+115                      "count": len(documents),
+116                  }
+117              )
+118          except DuplicateKeyError:
+119              # The device did not receive our previous answer and resent the packet.
+120              return TelemetryResult(accepted=0, duplicate=True)
+121          if packet.firmware:
+122              self.devices.update(device["_id"], {"firmware": packet.firmware})
+123          return TelemetryResult(accepted=self.readings.insert_many(documents), duplicate=False)
+124  
+125      def poll(self, device: Document) -> DevicePoll:
+126          """Hand over the next pending command and the list of requested stops."""
+127          device_id = device["_id"]
+128          stop_ids = [
+129              str(w["_id"])
+130              for w in self.waterings.find(
+131                  {
+132                      "deviceId": device_id,
+133                      "stopRequested": True,
+134                      "status": {"$in": [Status.SENT, Status.RUNNING]},
+135                  }
+136              )
+137          ]
+138          start = None
+139          if not self.waterings.has_running_on_device(device_id):
+140              start = self._send_next(device_id)
+141          return DevicePoll(start=start, stop=stop_ids, serverTime=utc_now())
+142  
+143      def acknowledge(self, device: Document, watering_id: ObjectId, ack: CommandAck) -> WateringOut:
+144          """Apply the execution report of the device to the command."""
+145          watering = self.waterings.get_or_raise(watering_id)
+146          ensure_owned_by(watering, device["_id"])
+147          allowed_from, target = ACK_TRANSITIONS[ack.event]
+148          now = utc_now()
+149          changes: Document = {"startedAt": now} if target == Status.RUNNING else {"finishedAt": now}
+150          if ack.usedLiters is not None:
+151              changes["usedLiters"] = ack.usedLiters
+152          if ack.event == "failed":
+153              changes["reasonCode"] = "device_failed"
+154          entry = log_entry(ack.event, ack.note, DEVICE_ACTOR)
+155          return self.watering_service.move(watering_id, allowed_from, target, changes, entry)
+156  
+157      def _send_next(self, device_id: ObjectId) -> DeviceCommand | None:
+158          pending = self.waterings.next_pending_for_device(device_id)
+159          if pending is None:
+160              return None
+161          sent = self.waterings.transition(
+162              pending["_id"],
+163              [Status.PENDING],
+164              {"status": Status.SENT, "sentAt": utc_now()},
+165              log_entry("sent", None, DEVICE_ACTOR),
+166          )
+167          if sent is None:  # cancelled between the query and the update
+168              return None
+169          zone = self.zones.get_or_raise(sent["zoneId"])
+170          return DeviceCommand(
+171              commandId=str(sent["_id"]),
+172              zoneId=str(zone["_id"]),
+173              valveChannel=zone["valveChannel"],
+174              planLiters=sent["planLiters"],
+175              planMinutes=sent["planMinutes"],
+176          )
+177  
+178      def _reading_document(self, device: Document, reading) -> Document:
+179          """Attach the reading to a zone by sensor code; tank level belongs to the device."""
+180          meta: Document = {"deviceId": device["_id"], "code": reading.code, "type": reading.type}
+181          is_tank_level = reading.type == SensorType.LEVEL and reading.code == device.get(
+182              "levelSensorCode"
+183          )
+184          if not is_tank_level:
+185              zone = self.zones.sensor_owner(device["_id"], reading.code)
+186              if zone is None:
+187                  raise AppError("unknown_sensor", status_code=422, sensor=reading.code)
+188              meta["zoneId"] = zone["_id"]
+189          return {"time": reading.time or utc_now(), "meta": meta, "value": reading.value}
+Б.7 Автентифікація користувача, ролі та пристрій
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/api/deps.py#L1-L63
+  1  """Shared FastAPI dependencies: database, current user, roles, current device."""
+  2  
+  3  from collections.abc import Callable
+  4  from typing import Annotated
+  5  
+  6  from fastapi import Depends, Header
+  7  from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+  8  from pymongo.database import Database
+  9  
+ 10  from app.core.errors import AuthError, ForbiddenError
+ 11  from app.db.client import get_database
+ 12  from app.models.enums import Role
+ 13  from app.repositories.base import Document
+ 14  from app.services.auth_service import AuthService
+ 15  from app.services.device_service import DeviceService
+ 16  
+ 17  bearer_scheme = HTTPBearer(auto_error=False, description="Token from POST /auth/login")
+ 18  
+ 19  DbDep = Annotated[Database, Depends(get_database)]
+ 20  BearerCredentials = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)]
+ 21  
+ 22  
+ 23  def get_bearer_token(credentials: BearerCredentials) -> str:
+ 24      if credentials is None:
+ 25          raise AuthError("not_authenticated")
+ 26      return credentials.credentials
+ 27  
+ 28  
+ 29  def get_current_user(token: Annotated[str, Depends(get_bearer_token)], db: DbDep) -> Document:
+ 30      """Resolve the user from ``Authorization: Bearer <token>``."""
+ 31      return AuthService(db).user_by_token(token)
+ 32  
+ 33  
+ 34  CurrentUser = Annotated[Document, Depends(get_current_user)]
+ 35  
+ 36  
+ 37  def require_roles(*roles: Role) -> Callable[[Document], Document]:
+ 38      """Dependency factory: allow the request only for the listed roles."""
+ 39  
+ 40      def checker(user: CurrentUser) -> Document:
+ 41          if user["role"] not in roles:
+ 42              raise ForbiddenError()
+ 43          return user
+ 44  
+ 45      return checker
+ 46  
+ 47  
+ 48  AdminUser = Annotated[Document, Depends(require_roles(Role.ADMIN))]
+ 49  OperatorUser = Annotated[Document, Depends(require_roles(Role.ADMIN, Role.OPERATOR))]
+ 50  FieldUser = Annotated[Document, Depends(require_roles(Role.ADMIN, Role.OPERATOR, Role.TECHNICIAN))]
+ 51  
+ 52  
+ 53  def get_current_device(
+ 54      db: DbDep,
+ 55      x_device_token: Annotated[
+ 56          str | None, Header(description="Token issued on registration")
+ 57      ] = None,
+ 58  ) -> Document:
+ 59      """Resolve the IoT device from the ``X-Device-Token`` header."""
+ 60      return DeviceService(db).authenticate(x_device_token)
+ 61  
+ 62  
+ 63  CurrentDevice = Annotated[Document, Depends(get_current_device)]
+Б.8 Ендпоїнти IoT-пристрою
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/api/v1/devices.py#L55-L72
+ 55  @device_router.post("/telemetry", response_model=TelemetryResult)
+ 56  def send_telemetry(packet: TelemetryPacket, device: CurrentDevice, db: DbDep) -> TelemetryResult:
+ 57      """Batch of readings from the device; a repeated ``packetId`` is ignored."""
+ 58      return DeviceService(db).ingest(device, packet)
+ 59  
+ 60  
+ 61  @device_router.get("/commands", response_model=DevicePoll)
+ 62  def poll_commands(device: CurrentDevice, db: DbDep) -> DevicePoll:
+ 63      """Next command to start and the commands the user asked to stop."""
+ 64      return DeviceService(db).poll(device)
+ 65  
+ 66  
+ 67  @device_router.post("/commands/{watering_id}/ack", response_model=WateringOut)
+ 68  def acknowledge_command(
+ 69      watering_id: str, body: CommandAck, device: CurrentDevice, db: DbDep
+ 70  ) -> WateringOut:
+ 71      """Report that a command started, finished, was stopped or failed."""
+ 72      return DeviceService(db).acknowledge(device, parse_object_id(watering_id), body)
+Б.9 Перетворення помилок на локалізовані відповіді
+GitHub репозиторій: https://github.com/NureYavorskaKarina/ark-pzpi-24-5-yavorska-karina/blob/main/Lab2/arkpz-pzpi-24-5-yavorska-karina-lab2/app/core/errors.py#L68-L120
+ 68  def _locale_of(request: Request) -> str:
+ 69      return getattr(request.state, "locale", "uk")
+ 70  
+ 71  
+ 72  def _error_response(
+ 73      request: Request, status_code: int, code: str, details: object = None, **params: object
+ 74  ) -> JSONResponse:
+ 75      body: dict = {
+ 76          "error": {"code": code, "message": translate(code, _locale_of(request), **params)}
+ 77      }
+ 78      if details is not None:
+ 79          body["error"]["details"] = jsonable_encoder(details)
+ 80      return JSONResponse(status_code=status_code, content=body)
+ 81  
+ 82  
+ 83  def _duplicate_field(exc: DuplicateKeyError) -> str:
+ 84      """Name of the unique field that caused a duplicate key error."""
+ 85      key_value = (exc.details or {}).get("keyValue") or {}
+ 86      return ", ".join(key_value) or "?"
+ 87  
+ 88  
+ 89  def register_error_handlers(app: FastAPI) -> None:
+ 90      """Attach handlers that turn exceptions into ``{"error": {...}}`` bodies."""
+ 91  
+ 92      @app.exception_handler(AppError)
+ 93      async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
+ 94          return _error_response(request, exc.status_code, exc.code, **exc.params)
+ 95  
+ 96      @app.exception_handler(RequestValidationError)
+ 97      async def handle_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+ 98          return _error_response(
+ 99              request, status.HTTP_422_UNPROCESSABLE_CONTENT, "validation_error", details=exc.errors()
+100          )
+101  
+102      @app.exception_handler(DuplicateKeyError)
+103      async def handle_duplicate(request: Request, exc: DuplicateKeyError) -> JSONResponse:
+104          return _error_response(
+105              request, status.HTTP_409_CONFLICT, "duplicate", field=_duplicate_field(exc)
+106          )
+107  
+108      @app.exception_handler(OperationFailure)
+109      async def handle_operation(request: Request, exc: OperationFailure) -> JSONResponse:
+110          if exc.code == DOCUMENT_VALIDATION_FAILURE:
+111              return _error_response(
+112                  request, status.HTTP_422_UNPROCESSABLE_CONTENT, "schema_violation"
+113              )
+114          logger.exception("MongoDB operation failed")
+115          return _error_response(request, status.HTTP_500_INTERNAL_SERVER_ERROR, "database_error")
+116  
+117      @app.exception_handler(PyMongoError)
+118      async def handle_database(request: Request, exc: PyMongoError) -> JSONResponse:
+119          logger.exception("MongoDB is unavailable or returned an error")
+120          return _error_response(request, status.HTTP_503_SERVICE_UNAVAILABLE, "database_error")
+Б.10 Результат запуску автоматичних тестів
+  1  test_auth_users.py::test_register_creates_viewer PASSED
+  2  test_auth_users.py::test_duplicate_username_conflict PASSED
+  3  test_auth_users.py::test_wrong_password_is_localized PASSED
+  4  test_auth_users.py::test_logout_invalidates_token PASSED
+  5  test_auth_users.py::test_missing_token PASSED
+  6  test_auth_users.py::test_viewer_cannot_create_zone PASSED
+  7  test_auth_users.py::test_only_admin_manages_users PASSED
+  8  test_auth_users.py::test_admin_cannot_change_own_role PASSED
+  9  test_auth_users.py::test_user_changes_own_preferences PASSED
+ 10  test_auth_users.py::test_invalid_object_id PASSED
+ 11  test_rules.py::test_allowed_command_passes PASSED
+ 12  test_rules.py::test_limits_are_inclusive PASSED
+ 13  test_rules.py::test_each_rule_rejects[changes0-reject_zone_inactive] PASSED
+ 14  test_rules.py::test_each_rule_rejects[changes1-reject_no_device] PASSED
+ 15  test_rules.py::test_each_rule_rejects[changes2-reject_volume_limit] PASSED
+ 16  test_rules.py::test_each_rule_rejects[changes3-reject_duration_limit] PASSED
+ 17  test_rules.py::test_each_rule_rejects[changes4-reject_zone_busy] PASSED
+ 18  test_rules.py::test_each_rule_rejects[changes5-reject_pump_busy] PASSED
+ 19  test_rules.py::test_each_rule_rejects[changes6-reject_no_level] PASSED
+ 20  test_rules.py::test_each_rule_rejects[changes7-reject_level_stale] PASSED
+ 21  test_rules.py::test_each_rule_rejects[changes8-reject_low_level] PASSED
+ 22  test_rules.py::test_inactive_zone_reported_before_limits PASSED
+ 23  test_waterings_device.py::test_full_cycle_and_plan_vs_fact PASSED
+ 24  test_waterings_device.py::test_conflicting_command_is_rejected_and_logged PASSED
+ 25  test_waterings_device.py::test_limits_and_low_water PASSED
+ 26  test_waterings_device.py::test_stale_or_missing_level_blocks PASSED
+ 27  test_waterings_device.py::test_pump_is_shared_by_device_zones PASSED
+ 28  test_waterings_device.py::test_cancel_only_before_sending PASSED
+ 29  test_waterings_device.py::test_stop_request_reaches_device PASSED
+ 30  test_waterings_device.py::test_device_cannot_touch_foreign_command PASSED
+ 31  test_waterings_device.py::test_finish_requires_volume PASSED
+ 32  test_waterings_device.py::test_telemetry_packet_is_idempotent PASSED
+ 33  test_waterings_device.py::test_unknown_sensor_and_bad_values PASSED
+ 34  test_waterings_device.py::test_device_token_checks PASSED
+ 35  test_zones_schedules.py::test_create_and_filter_zones PASSED
+ 36  test_zones_schedules.py::test_moisture_range_validated PASSED
+ 37  test_zones_schedules.py::test_duplicate_zone_name PASSED
+ 38  test_zones_schedules.py::test_valve_channel_rules PASSED
+ 39  test_zones_schedules.py::test_sensor_codes_are_unique PASSED
+ 40  test_zones_schedules.py::test_technician_adds_sensor_but_not_zone PASSED
+ 41  test_zones_schedules.py::test_schedule_respects_zone_limits PASSED
+ 42  test_zones_schedules.py::test_zone_with_history_cannot_be_deleted PASSED
+ 43  ======================== 42 passed, 1 warning in 11.14s ========================
